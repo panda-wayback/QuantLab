@@ -1,0 +1,75 @@
+name: quantlab.sync
+function: 后台下载:把数据库缺的区间提交为下载任务,单个执行者按任务排队串行向数据源取数,逐小段写入并记为已获取,可查询进度与取消。
+modules: []
+input:
+  - name: SyncService(store, sources, settings, unknown_source='unknown')
+    type: "store: 存储约定(见 contract);sources: quantlab.datasource.DataSources;settings: quantlab.config.Settings;unknown_source: str(store.adj_factor_source 返回它表示因子来源未知)"
+    desc: 创建下载服务;此时不访问网络,也不启动后台线程(第一次提交任务时才启动)。
+  - name: SyncService.submit(symbol, dataset, lo, hi, freq=None)
+    type: "symbol: 标准代码;dataset: 'daily' | 'minute_5' | 'minute_15' | 'minute_30' | 'minute_60';lo, hi: date(闭区间,调用方已截到合法范围);freq: int|None(分钟 K 的周期,日 K 为 None)"
+    desc: 为 [lo, hi] 里数据库缺的部分提交下载任务,立即返回,不等下载。
+  - name: SyncService.wait(task_id, timeout=None)
+    type: "task_id: int;timeout: float|None(秒)"
+    desc: 阻塞到任务结束;任务失败时抛出当初的错误,被取消时抛 TaskCancelledError。
+  - name: SyncService.get(task_id)
+    type: "task_id: int"
+    desc: 查询任务状态。
+  - name: SyncService.list()
+    type: 无参数
+    desc: 全部任务(按提交先后,含最近已结束的至多 200 个)。
+  - name: SyncService.cancel(task_id)
+    type: "task_id: int"
+    desc: 取消任务。
+  - name: SyncService.close()
+    type: 无参数
+    desc: 取消排队中的任务,请求进行中的任务在当前小段结束后停止,等待后台线程退出;之后不再接受新任务。不关闭 sources 与 store。
+output:
+  - name: SyncService.submit
+    type: "TaskInfo|None"
+    desc: 任务状态;没有缺口时为 None;已有同一(股票、数据集、起止)的未结束任务时返回它,不重复提交。
+  - name: SyncService.wait
+    type: "TaskInfo"
+    desc: 任务结束时的状态。
+  - name: SyncService.get
+    type: "TaskInfo|None"
+    desc: 不存在时为 None。
+  - name: SyncService.list
+    type: "list[TaskInfo]"
+    desc: 任务列表。
+  - name: SyncService.cancel
+    type: "TaskInfo|None"
+    desc: 取消后的状态;不存在时为 None;已结束的任务原样返回。
+  - name: TaskInfo
+    type: "id: int;symbol: str;dataset: str;start: date;end: date;state: queued|running|done|failed|cancelled;done: int(已完成的小段数);total: int(共需小段数);error: str|None(失败原因)"
+    desc: 任务状态快照(不可变)。
+contract:
+  - 存储约定:store 提供 missing_ranges(symbol, dataset, start, end)、save_daily_bars(df, source)、save_minute_bars(df, source)、mark_covered(symbol, dataset, start, end, source)、adj_factor_source(symbol)、save_adj_factors(symbol, df, source),含义同 quantlab.db.Database 的同名方法;实际由 Adapter 把 Database 传入。本 Module 不直接依赖 quantlab.db。
+  - submit 不访问网络:只算缺口(含数据库已获取的范围)与所需请求数;缺口为空返回 None。
+  - 范围上限:缺口按数据源声明的 max_span_days(没有声明时日 K 365 天、分钟 K 20 天)分小段,小段数超过 settings.max_fetch_requests 时抛 RangeTooLargeError,不创建任务、不访问数据源;数据库已有的区间不计入。
+  - 只有一个后台执行者,任务串行;排队中的任务最近提交的先执行。数据源的限速、重试、换源、冷却由 quantlab.datasource 负责。
+  - 任务开始时重新计算缺口(排队期间别的任务可能已补上一部分),total 随之更新;缺口已空则直接 done,不访问数据源。
+  - 每取完一小段就写入 store 并记为已获取(记录提供数据的源名字),之后立即可读;任务失败或取消时,已完成的小段保留,失败的小段不记为已获取,下次提交会重新取。
+  - 开始取数前刷新该股票的复权因子(规则同此前的 Adapter:因子整体来自同一个源;库里已有某源的因子时只向它刷新,失败则保留已有因子;没有因子时按优先级取,失败则任务失败)。
+  - 任何取数失败都使任务进入 failed 并记录原因(SourceError 的信息含「已暂停请求,约 HH:MM 后再试」等);不自动重试。
+  - 取消:排队中的任务立即变为 cancelled;进行中的任务取完当前小段即停,变为 cancelled。
+  - 已结束的任务保留供查询,至多保留最近 200 个。多线程调用安全。
+depends:
+  - backend/quantlab/datasource
+  - backend/quantlab/config
+errors:
+  - code: RangeTooLargeError
+    desc: 缺口所需请求数超过 settings.max_fetch_requests;信息含所需次数与上限。
+  - code: TaskCancelledError
+    desc: wait 等待的任务已被取消。
+  - code: SourceError
+    desc: wait 等待的任务失败于网络或数据源故障(来自 quantlab.datasource,也可从 quantlab.sync 导入)。
+tests:
+  - 提交缺口 → wait 后 state 为 done,数据可读,缺口为空;已完整覆盖再提交 → 返回 None 且不访问数据源。
+  - 已有部分覆盖 → 只下载缺的两端;两个重叠的任务 → 后者开始时缺口已补上,数据源只被请求一次。
+  - 分钟 K 60 天按每段 20 天分 3 段 → total 为 3,进行中 done 递增,已完成的段已可读。
+  - 重复提交同一(股票、数据集、起止)的未结束任务 → 返回同一任务,只下载一次。
+  - 请求数超过上限 → 抛 RangeTooLargeError,没有创建任务、没有访问数据源;恰好等于上限 → 允许。
+  - 数据源失败 → 任务 failed 且带原因,wait 抛 SourceError,失败区间不记为已获取;再提交 → 新任务成功。
+  - 取消排队中的任务 → 立即 cancelled,没有访问数据源;取消进行中的任务 → 当前小段后停止,已完成的小段保留;取消不存在/已结束的任务 → None/原样返回。
+  - 排队三个任务 → 最近提交的先执行。
+  - close 后 → 后台线程退出,再提交抛 RuntimeError。

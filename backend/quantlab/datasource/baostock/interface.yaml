@@ -1,0 +1,40 @@
+name: quantlab.datasource.baostock
+function: BaoStock 数据源插件:股票列表、日 K、5/15/30/60 分钟 K、复权因子(不复权价)。
+modules: []
+input:
+  - name: create()
+    type: 无参数
+    desc: 返回 BaostockClient 插件对象(满足 quantlab.datasource 的数据源插件约定,name 为 baostock);不访问网络,不要求 baostock SDK 已安装,首次取数时才导入并登录。
+  - name: BaostockClient.fetch(dataset, **params)
+    type: "dataset: stock_list | daily_bars | minute_bars | adj_factors;params 见 quantlab.datasource 的「数据集参数」"
+    desc: 按数据集取数,返回标准格式数据。
+  - name: BaostockClient.close()
+    type: 无参数
+    desc: 登出并释放会话;未取过数时安全。
+  - name: BaostockClient.capabilities / limits
+    type: "list[Capability] / Limits"
+    desc: 能力声明:stock_list;daily_bars(最早 1990-12-19,单次 ≤ 250 条);minute_bars(周期 5/15/30/60,最早 2020-01-02,单次 ≤ 250 条);adj_factors。节制:间隔 2 秒加 0~1 秒随机抖动、重试 2 次、重试等待 5 秒、每分钟 30 次、每天 2000 次;首次被拒绝冷却 12 小时(720 分钟),反复被拒绝加倍,最长 72 小时(4320 分钟)。
+output:
+  - name: BaostockClient.fetch
+    type: "list[StockInfo] | pandas.DataFrame"
+    desc: stock_list 返回 A 股(不含北交所、B 股)股票列表;其余返回格式同 quantlab.models 校验函数输出的不复权数据,没有数据时为空表。
+contract:
+  - 价格为不复权价,成交量单位股,成交额单位元,换手率为百分比;停牌日不返回行;分钟 K 的时间为该根 K 线的结束时间,北京时间。
+  - 股票代码用 600000.SH 写法;北交所代码抛 ValueError。
+  - 登录或查询返回错误码 10001011(黑名单用户)或信息含「黑名单」时抛 SourceRefusedError,其余错误抛 RuntimeError;会话失效时下次取数自动重新登录。
+  - 会话保护:只用一个会话,取数与空闲登出互斥;两次登录(含失败的登录)至少间隔 300 秒,不足时不联网,抛 SourceUnavailableError;会话空闲超过 900 秒自动登出,下次取数再登录;创建对象与关闭不联网。
+  - 本插件不做限速与重试,由 quantlab.datasource 负责。
+depends:
+  - backend/quantlab/datasource
+  - backend/quantlab/models
+  - ext:baostock
+  - ext:pandas
+errors:
+  - code: SourceRefusedError
+    desc: BaoStock 拒绝访问(黑名单用户)。
+tests:
+  - 用假 baostock SDK:四个数据集的字段转换、停牌日过滤、B 股与北交所过滤、分钟 K 时间解析、复权因子转换正确;返回数据通过 quantlab.models 校验。
+  - 查询或登录返回 10001011 或「黑名单」抛 SourceRefusedError,其余错误抛 RuntimeError;失败后下次取数重新登录(距上次登录不足 300 秒时抛 SourceUnavailableError 且不联网,失败的登录也计入间隔,满 300 秒后才重新登录)。
+  - 空闲超过设定时间自动登出,下次取数再登录;关闭后不再有定时登出。
+  - 能力声明与 limits 符合接口描述;未安装 SDK 时 create() 与 close() 不报错,首次取数才失败。
+  - Live Test(--network):用真实 BaoStock 取 600000.SH 的股票列表、日 K、分钟 K 与复权因子,格式正确,复权结果与 BaoStock 自身的后复权价误差小于 0.1%。

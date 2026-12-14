@@ -1,0 +1,87 @@
+name: quantlab.api
+function: HTTP 接口:股票列表、日 K、分钟 K(含缺失区间与后台下载任务)、下载任务的查询与取消,数据一律经 adapter 取得。
+modules: []
+input:
+  - name: create_app(adapter)
+    type: "adapter: quantlab.adapter.Adapter"
+    desc: 创建 FastAPI 应用;不访问网络。数据库与数据源由调用方通过 adapter 注入;应用不负责关闭 adapter。
+  - name: "GET /sync/tasks"
+    type: 无参数
+    desc: 列出后台下载任务。
+  - name: "GET /sync/tasks/{task_id}"
+    type: "路径参数 task_id: int"
+    desc: 查询一个下载任务。
+  - name: "DELETE /sync/tasks/{task_id}"
+    type: "路径参数 task_id: int"
+    desc: 取消一个下载任务。
+  - name: "GET /stocks"
+    type: "查询参数 status: L|D(可选);exchange: SH|SZ(可选);keyword: str(可选,代码或名称包含);limit: int(1~1000,默认 100);offset: int(不小于 0,默认 0)"
+    desc: 查询 A 股股票列表,按股票代码升序。
+  - name: "GET /stocks/{symbol}"
+    type: "路径参数 symbol: str(任意可识别写法,如 600000、sh.600000、600000.SH)"
+    desc: 查询单只股票。
+  - name: "GET /bars/daily"
+    type: "查询参数 symbol: str(必填);start: YYYY-MM-DD(可选);end: YYYY-MM-DD(可选);adjust: none|qfq|hfq(默认 none,依次为除权、前复权、后复权);fetch: none|background|wait(默认 background)"
+    desc: 查询日 K,闭区间;fetch=none 只读本地、不访问网络;fetch=background 立即返回本地已有的,缺的部分提交后台下载;fetch=wait 等补齐再返回;start 缺省为上市日(不早于 2005-01-01),end 缺省为最近已收盘交易日。
+  - name: "GET /bars/minute"
+    type: "查询参数 symbol: str(必填);freq: int(必填,5/15/30/60);start: YYYY-MM-DD(可选);end: YYYY-MM-DD(可选);adjust: 同日 K;limit: int(1~20000,默认 5000);offset: int(不小于 0,默认 0);fetch: 同日 K(默认 background)"
+    desc: 查询分钟 K,按交易日闭区间,可分页;start 缺省为 2020-01-01(或上市日,取较晚的),end 缺省为最近已收盘交易日。
+output:
+  - name: "GET /stocks"
+    type: "HTTP 200,JSON 数组,元素为 {symbol, name, exchange, list_date, delist_date, status}"
+    desc: symbol 如 600000.SH;list_date、delist_date 为 YYYY-MM-DD 或 null;status 为 L(上市)或 D(退市);没有符合条件的股票时为 []。
+  - name: "GET /stocks/{symbol}"
+    type: "HTTP 200,JSON 对象,字段同 GET /stocks 的元素"
+    desc: 股票信息。
+  - name: "GET /bars/daily"
+    type: "HTTP 200,JSON 对象 {bars, missing, tasks};bars 元素为 {symbol, trade_date, open, high, low, close, volume, amount, turnover},按 trade_date 升序;missing 元素为 {start, end}(YYYY-MM-DD,本地没获取过的范围);tasks 元素为下载任务(见 GET /sync/tasks)"
+    desc: trade_date 为 YYYY-MM-DD;价格为元(按 adjust 复权),volume 为股,amount 为元,turnover 为百分比;没有数据时 bars 为 []。fetch=none 或 wait 时 tasks 为 [];fetch=wait 时 missing 为 []。
+  - name: "GET /bars/minute"
+    type: "HTTP 200,JSON 对象 {bars, missing, tasks};bars 元素为 {symbol, freq, bar_time, open, high, low, close, volume, amount},按 bar_time 升序;missing、tasks 同日 K"
+    desc: bar_time 为 YYYY-MM-DD HH:MM:SS(北京时间,该根 K 线的结束时间);其余字段含义同日 K。
+  - name: "GET /sync/tasks"
+    type: "HTTP 200,JSON 数组,元素为 {id, symbol, dataset, start, end, state, done, total, error}"
+    desc: 下载任务,按提交先后;dataset 为 daily 或 minute_5/15/30/60;state 为 queued|running|done|failed|cancelled;done/total 为已完成/共需小段数;error 为失败原因或 null。
+  - name: "GET /sync/tasks/{task_id}"
+    type: "HTTP 200,JSON 对象,字段同上"
+    desc: 单个下载任务,不存在返回 404。
+  - name: "DELETE /sync/tasks/{task_id}"
+    type: "HTTP 200,JSON 对象,字段同上"
+    desc: 取消任务:排队中立即变为 cancelled,进行中取完当前一小段即停;已结束的原样返回;不存在返回 404。
+contract:
+  - 除取消下载任务(DELETE /sync/tasks/{task_id})外没有写入、修改、删除接口,没有执行任意 SQL 的接口。
+  - 所有数据都经 adapter 取得;默认(fetch=background)读取立即返回本地已有的数据,缺的区间在后台下载,完成后再次读取即可得到;fetch=wait 才会等待下载,首次查询较长区间时响应较慢。
+  - 价格、成交量等数值按 adapter 返回的原样输出;缺失值(如没有换手率)输出为 null,不输出 NaN。
+  - 查询区间没有数据(如停牌、上市之前、start 晚于 end)返回 200 和 [],不是错误。
+  - '错误响应的 JSON 为 {"detail": "错误说明"}。'
+  - 股票代码、复权方式、分钟周期的取值非法返回 400;查询区间过大(数据库缺的部分需向数据源请求的次数超过上限)返回 400,detail 提示缩小起止日期;必填参数缺失、参数类型或日期格式错误、limit/offset 越界返回 422。
+  - 股票不在股票列表中(含北交所股票)返回 404。
+  - fetch=wait 时网络或数据源故障、数据库又没有所需数据返回 502;故障的区间下次查询会重试。fetch=none 与 background 不会因数据源故障报错,失败体现在任务的 state 与 error 上。
+  - fetch 取值非法返回 422;下载任务不存在返回 404。
+  - 同一应用可被多个请求并发调用;同一只股票的同一种数据被同时查询时只下载一次;读取不被下载阻塞。
+depends:
+  - backend/quantlab/adapter
+  - backend/quantlab/models
+  - ext:fastapi
+  - ext:pandas
+errors:
+  - code: "400"
+    desc: 股票代码无法识别、adjust 不是 none/qfq/hfq、freq 不是 5/15/30/60、查询区间过大(请缩小起止日期)。
+  - code: "404"
+    desc: 股票不在股票列表中;下载任务不存在。
+  - code: "422"
+    desc: 必填参数缺失,参数类型或日期格式错误,limit 或 offset 越界,fetch 取值非法。
+  - code: "502"
+    desc: fetch=wait 时网络或数据源故障,无法获得所需数据。
+tests:
+  - 用假 Adapter(内存数据库加假数据源)创建应用,GET /stocks 的过滤、分页、排序与字段格式正确;GET /stocks/{symbol} 对任意写法的代码返回同一只股票。
+  - GET /bars/daily(fetch=wait)返回字段、升序、日期格式正确;三种 adjust 的价格与 Adapter 一致;没有数据时 bars 为 [] 且 missing、tasks 为 [];缺失的换手率输出为 null。
+  - fetch=none → 不访问数据源、tasks 为 [],missing 报告缺口;默认 background → 立即返回 missing 与任务,任务结束后再读 missing 为 []、数据完整;失败的任务带 error,再读会提交新任务。
+  - GET /sync/tasks、GET/DELETE /sync/tasks/{id} 的字段与取消行为正确,不存在返回 404;fetch 取值非法返回 422。
+  - GET /bars/minute 返回字段与时间格式正确;分页拼接结果等于不分页;freq 为 1 返回 400。
+  - 区间过大(缺的部分需要的数据源请求数超过上限)返回 400 且 detail 含「请求范围过大」,数据源没有被调用。
+  - 代码非法、adjust 非法返回 400;股票不存在、北交所代码返回 404;缺 symbol、日期格式错误、limit 为 0 返回 422;错误响应带 detail。
+  - 数据源故障返回 502,恢复后重新查询成功。
+  - 同一数据第二次查询不触发数据源请求。
+  - 多线程同时请求同一只股票,数据源只被请求一次。
+  - 应用中除 DELETE /sync/tasks/{task_id} 外没有 POST、PUT、DELETE 路由。

@@ -1,0 +1,16 @@
+name: quantlab
+function: QuantLab:A 股 K 线数据的本地存储与查询系统,后端与前端分目录存放。
+modules:
+  - path: backend
+    function: 后端:A 股 K 线数据的本地存储与 HTTP 查询服务。
+  - path: frontend
+    function: Flutter 前端:搜索股票查看 K 线图与成交量,可切换周期和复权方式,可拖动、缩放与按年份跳转,深色专业界面。
+input: []
+output: []
+contract:
+  - 后端代码只放在 `backend/`,前端代码只放在 `frontend/`,两者不混放;文档放在 `docs/`,前后端共用。
+  - 每个已登记 Module 的目录下有符合格式的 `interface.yaml`,上级 `modules` 中的 `function` 与其自身的 `function` 一致。
+  - 所有 `interface.yaml` 的 `depends` 路径为仓库根相对路径,依赖图无环。
+depends: []
+tests:
+  - "Integration Test:遍历所有登记的 Module,`interface.yaml` 含全部必填字段,`contract` 与 `tests` 非空;上级 `modules` 的 `path` 都存在,`function` 与子 Module 自身一致;所有 `depends` 指向已登记的 Module 或 `ext:`,且依赖图无环。"

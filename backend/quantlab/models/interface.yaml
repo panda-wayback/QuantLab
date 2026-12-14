@@ -1,0 +1,74 @@
+name: quantlab.models
+function: 共享的 K 线与股票数据格式、校验规则和股票代码规范。
+modules: []
+input:
+  - name: normalize_symbol(raw)
+    type: str
+    desc: 任意写法的股票代码,如 "600000"、"sh.600000"、"SH600000"、"600000.sh",大小写不敏感,首尾空白忽略。
+  - name: split_symbol(symbol)
+    type: str
+    desc: 任意写法的股票代码。
+  - name: validate_daily_bars(df)
+    type: "pandas.DataFrame,必需列 symbol, trade_date, open, high, low, close, volume, amount;可选列 turnover"
+    desc: 待校验的日 K 数据。
+  - name: validate_minute_bars(df)
+    type: "pandas.DataFrame,必需列 symbol, freq, bar_time, open, high, low, close, volume, amount"
+    desc: 待校验的分钟 K 数据。
+  - name: validate_adj_factors(df)
+    type: "pandas.DataFrame,必需列 symbol, ex_date, factor"
+    desc: 待校验的复权因子。
+  - name: empty_daily_bars() / empty_minute_bars() / empty_adj_factors()
+    type: 无参数
+    desc: 获取只有列定义、没有数据行的空数据表。
+output:
+  - name: normalize_symbol
+    type: "str,格式 600000.SH / 000001.SZ / 920000.BJ"
+    desc: 统一格式的股票代码。
+  - name: split_symbol
+    type: "tuple[str, str]"
+    desc: (6 位代码, 交易所 SH/SZ/BJ)。
+  - name: validate_daily_bars
+    type: "pandas.DataFrame,列依次为 symbol, trade_date, open, high, low, close, volume, amount, turnover"
+    desc: 规整后的日 K;trade_date 为 datetime64[ns](当天 0 点),数值列为 float64,缺失为 NaN。
+  - name: validate_minute_bars
+    type: "pandas.DataFrame,列依次为 symbol, freq, bar_time, open, high, low, close, volume, amount"
+    desc: 规整后的分钟 K;freq 为 int,bar_time 为 datetime64[ns],数值列为 float64。
+  - name: validate_adj_factors
+    type: "pandas.DataFrame,列依次为 symbol, ex_date, factor"
+    desc: 规整后的复权因子;ex_date 为 datetime64[ns],factor 为 float64。
+  - name: empty_daily_bars / empty_minute_bars / empty_adj_factors
+    type: pandas.DataFrame
+    desc: 列定义与对应 validate_* 的输出一致的空表。
+  - name: StockInfo
+    type: "dataclass(symbol: str, name: str, exchange: str, list_date: date|None, delist_date: date|None, status: str)"
+    desc: 股票基础信息;exchange 为 SH/SZ/BJ;status 为 "L"(上市)或 "D"(退市)。
+  - name: MINUTE_FREQS
+    type: "tuple[int],值为 (5, 15, 30, 60)"
+    desc: 支持的分钟 K 周期。
+contract:
+  - 交易所按代码前缀判定:以 92、4、8 开头为 BJ;以 6、9 开头为 SH;以 0、2、3 开头为 SZ。
+  - 日 K、分钟 K 约定单位:价格为元,成交量为股,成交额为元,换手率为百分比(1.5 表示 1.5%);均为不复权价。
+  - 分钟 K 的 bar_time 为该根 K 线的结束时间。
+  - validate_* 按 (symbol, 时间列[, freq]) 去重,重复时保留最后一条,并按这些键升序排列。
+  - validate_* 把数值列转为 float64,无法转换的值变为 NaN;不修改传入的 DataFrame。
+  - validate_daily_bars 在没有 turnover 列时补一列全为 NaN。
+  - validate_adj_factors 的 factor 为后复权因子,是自 ex_date 起生效的阶梯函数,第一个 ex_date 之前视为 1;factor 为空的行被丢弃。
+  - validate_minute_bars 的 freq 只能是 MINUTE_FREQS 中的值。
+  - empty_* 的输出可以直接传入对应的 validate_*,结果仍为空表。
+depends:
+  - ext:pandas
+errors:
+  - code: InvalidSymbolError
+    desc: 无法识别的股票代码,或不是字符串。
+  - code: MissingColumnError
+    desc: validate_* 的输入缺少必需列。
+  - code: InvalidFreqError
+    desc: 分钟 K 周期不在 MINUTE_FREQS 中。
+tests:
+  - normalize_symbol 对各种写法(带前缀、带点、大小写、首尾空白)得到统一格式;BJ、SH、SZ 前缀判定正确;非法输入抛 InvalidSymbolError。
+  - split_symbol 返回代码与交易所。
+  - validate_daily_bars 对乱序、重复、字符串数值的输入,输出列顺序、类型、去重与排序符合约定;缺 turnover 补 NaN;缺必需列抛 MissingColumnError。
+  - validate_minute_bars 同上;freq 为 1 抛 InvalidFreqError。
+  - validate_adj_factors 丢弃空因子行、去重、升序。
+  - empty_* 的列与 validate_* 输出一致,且可再次通过 validate_*。
+  - 传入的 DataFrame 在校验后保持不变。

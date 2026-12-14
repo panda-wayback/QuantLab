@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+import sys
+import time
+from dataclasses import asdict
+from datetime import date
+from typing import Literal
+
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+
+from quantlab.adapter import (
+    Adapter,
+    RangeTooLargeError,
+    SourceError,
+    StockNotFoundError,
+    TaskCancelledError,
+    TaskInfo,
+)
+from quantlab.models import MINUTE_FREQS, InvalidFreqError, InvalidSymbolError, StockInfo
+
+_ADJUSTS = ("none", "qfq", "hfq")
+FetchMode = Literal["none", "background", "wait"]
+
+
+def _stock_json(s: StockInfo) -> dict:
+    d = asdict(s)
+    for key in ("list_date", "delist_date"):
+        d[key] = d[key].isoformat() if d[key] is not None else None
+    return d
+
+
+def _records(df: pd.DataFrame) -> list[dict]:
+    out = df.astype(object).where(df.notna(), None)
+    return out.to_dict("records")
+
+
+def _daily_json(df: pd.DataFrame) -> list[dict]:
+    df = df.copy()
+    df["trade_date"] = df["trade_date"].dt.strftime("%Y-%m-%d")
+    return _records(df)
+
+
+def _minute_json(df: pd.DataFrame) -> list[dict]:
+    df = df.copy()
+    df["bar_time"] = df["bar_time"].dt.strftime("%Y-%m-%d %H:%M:%S")
+    return _records(df)
+
+
+def _task_json(t: TaskInfo) -> dict:
+    return {
+        "id": t.id,
+        "symbol": t.symbol,
+        "dataset": t.dataset,
+        "start": t.start.isoformat(),
+        "end": t.end.isoformat(),
+        "state": t.state,
+        "done": t.done,
+        "total": t.total,
+        "error": t.error,
+    }
+
+
+def _result_json(bars: list[dict], result) -> dict:
+    return {
+        "bars": bars,
+        "missing": [{"start": a.isoformat(), "end": b.isoformat()} for a, b in result.missing],
+        "tasks": [_task_json(t) for t in result.tasks],
+    }
+
+
+def _check_adjust(adjust: str) -> None:
+    if adjust not in _ADJUSTS:
+        raise HTTPException(400, f"adjust 必须是 {list(_ADJUSTS)} 之一: {adjust!r}")
+
+
+def create_app(adapter: Adapter) -> FastAPI:
+    app = FastAPI(title="QuantLab", description="A 股 K 线数据查询接口")
+
+    def error_handler(status: int):
+        async def handler(request: Request, exc: Exception) -> JSONResponse:
+            return JSONResponse(status_code=status, content={"detail": str(exc)})
+
+        return handler
+
+    app.add_exception_handler(InvalidSymbolError, error_handler(400))
+    app.add_exception_handler(InvalidFreqError, error_handler(400))
+    app.add_exception_handler(RangeTooLargeError, error_handler(400))
+    app.add_exception_handler(StockNotFoundError, error_handler(404))
+    app.add_exception_handler(SourceError, error_handler(502))
+    app.add_exception_handler(TaskCancelledError, error_handler(503))
+
+    @app.middleware("http")
+    async def timing(request: Request, call_next):
+        t0 = time.perf_counter()
+        response = await call_next(request)
+        print(
+            f"[timing] {request.url.path} total={1000*(time.perf_counter()-t0):.0f}ms",
+            file=sys.stderr,
+            flush=True,
+        )
+        return response
+
+    @app.get("/stocks")
+    def list_stocks(
+        status: Literal["L", "D"] | None = None,
+        exchange: Literal["SH", "SZ"] | None = None,
+        keyword: str | None = None,
+        limit: int = Query(100, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
+    ):
+        stocks = adapter.get_stocks(status, exchange, keyword, limit, offset)
+        return [_stock_json(s) for s in stocks]
+
+    @app.get("/stocks/{symbol}")
+    def get_stock(symbol: str):
+        return _stock_json(adapter.get_stock(symbol))
+
+    @app.get("/bars/daily")
+    def daily_bars(
+        symbol: str,
+        start: date | None = None,
+        end: date | None = None,
+        adjust: str = "none",
+        fetch: FetchMode = "background",
+    ):
+        _check_adjust(adjust)
+        r = adapter.read_daily_bars(symbol, start, end, adjust, fetch)
+        return _result_json(_daily_json(r.bars), r)
+
+    @app.get("/bars/minute")
+    def minute_bars(
+        symbol: str,
+        freq: int,
+        start: date | None = None,
+        end: date | None = None,
+        adjust: str = "none",
+        limit: int = Query(5000, ge=1, le=20000),
+        offset: int = Query(0, ge=0),
+        fetch: FetchMode = "background",
+    ):
+        if freq not in MINUTE_FREQS:
+            raise HTTPException(400, f"freq 必须是 {list(MINUTE_FREQS)} 之一: {freq}")
+        _check_adjust(adjust)
+        r = adapter.read_minute_bars(symbol, freq, start, end, adjust, limit, offset, fetch)
+        return _result_json(_minute_json(r.bars), r)
+
+    @app.get("/sync/tasks")
+    def list_tasks():
+        return [_task_json(t) for t in adapter.list_tasks()]
+
+    @app.get("/sync/tasks/{task_id}")
+    def get_task(task_id: int):
+        t = adapter.get_task(task_id)
+        if t is None:
+            raise HTTPException(404, f"下载任务不存在: {task_id}")
+        return _task_json(t)
+
+    @app.delete("/sync/tasks/{task_id}")
+    def cancel_task(task_id: int):
+        t = adapter.cancel_task(task_id)
+        if t is None:
+            raise HTTPException(404, f"下载任务不存在: {task_id}")
+        return _task_json(t)
+
+    return app

@@ -1,0 +1,28 @@
+name: quantlab.frontend.ui
+function: 单页面:工具栏、搜索框、K 线图区、状态与下载提示、最近查看栏、设置与跳转弹窗,以及本机保存(API 地址、最近查看)。
+modules: []
+input:
+  - name: "KlineApp(prefs, client=null, now=null, extendGap=2秒, extendFast=500毫秒, pollInterval=500毫秒)"
+    type: "prefs: SharedPreferences;client: http.Client|null;now: DateTime Function()|null;extendGap、extendFast、pollInterval: Duration"
+    desc: 应用根 Widget;启动后用已保存(或默认)的 API 地址显示默认股票的 K 线图;client、now 与时间参数供测试注入。
+  - name: 用户操作
+    type: "搜索、选周期、选复权、跳转年份、设置、点击最近查看、悬停与点选 K 线、拖动与缩放、取消或重试下载"
+    desc: 行为见 frontend/interface.yaml 的 input。
+output:
+  - name: 界面
+    type: "工具栏、信息行、K 线图、状态提示、下载提示、最近查看栏"
+    desc: 见 frontend/interface.yaml 的 output;另有下载提示:完整加载的下载在图右上角显示「正在下载 起止 (已完成/共)」加「取消」,失败显示「下载失败:原因」加「重试」;本地没有任何数据时图区居中显示下载进度或失败重试;向前、向后补充需要下载时在图左上角、右上角显示同样的提示与取消。
+contract:
+  - 只经 store 取数据,不直接发请求;图表只经参数与回调与界面交互。
+  - 悬停、点选、窗口中心时间属于界面状态;换数据(加载中、换代号)时清除悬停,加载中清除点选。
+  - 最近查看:数据加载成功(含下载后第一次出现数据)记入;通过右侧栏点击切换的不改变顺序,搜索框查看已有的移到最前;最多 10 只,按标准代码去重,保存在本机。
+  - 设置:API 地址保存在本机,保存后立即用新地址重新加载。
+depends:
+  - frontend/lib/store
+  - frontend/lib/chart
+  - ext:flutter
+  - ext:shared_preferences
+  - ext:http
+tests:
+  - 经假 HTTP 客户端:启动、搜索、设置、周期与复权切换、错误与重试、最近查看、悬停、拖动缩放、预加载与补充、跳转、点选、下载进度显示与取消、下载失败重试(见 frontend 的测试)。
+  - 最近查看列表的去重与上限(纯函数测试)。

@@ -1,0 +1,51 @@
+name: quantlab.backend
+function: 后端:A 股 K 线数据的本地存储与 HTTP 查询服务。
+modules:
+  - path: quantlab/models
+    function: 共享的 K 线与股票数据格式、校验规则和股票代码规范。
+  - path: quantlab/config
+    function: 加载并校验服务配置(默认值、YAML 文件、环境变量)。
+  - path: quantlab/db
+    function: DuckDB 本地数据库的读写:按登记的数据集保存股票列表、日 K、分钟 K、复权因子及其来源与获取记录,并按除权、前复权、后复权查询 K 线。
+  - path: quantlab/datasource
+    function: 数据源框架:数据源插件的约定与能力声明、按配置加载插件、按能力与优先级选源并在失败时换源、每个源独立的串行请求、限速、频率预算与落盘的冷却。
+  - path: quantlab/sync
+    function: 后台下载:把数据库缺的区间提交为下载任务,单个执行者按任务排队串行向数据源取数,逐小段写入并记为已获取,可查询进度与取消。
+  - path: quantlab/adapter
+    function: 统一取数入口:读取只看本地数据库并报告缺失区间,缺的部分按 fetch 模式不取、后台下载或等待下载完成;返回股票列表、日 K 与分钟 K 及下载任务状态。
+  - path: quantlab/api
+    function: HTTP 接口:股票列表、日 K、分钟 K(含缺失区间与后台下载任务)、下载任务的查询与取消,数据一律经 adapter 取得。
+input:
+  - name: python -m quantlab [--config FILE] [--host HOST] [--port PORT]
+    type: "--config: str(YAML 配置文件,缺省按 quantlab.config 的规则);--host: str(默认 127.0.0.1);--port: int(默认 8000)"
+    desc: 在 backend 目录下启动 HTTP 服务:按配置打开数据库,组装 adapter 与 api 并运行,按 Ctrl+C 退出。
+  - name: quantlab.server.build_app(settings, sources=None)
+    type: "settings: quantlab.config.Settings;sources: 数据源插件|list[数据源插件]|quantlab.datasource.DataSources|None(None 表示按配置加载)"
+    desc: 按配置打开数据库,组装 adapter 与 api,返回 FastAPI 应用;应用关闭时关闭 adapter 与数据库。
+output:
+  - name: python -m quantlab
+    type: "HTTP 服务"
+    desc: 提供 quantlab.api 定义的全部查询接口。
+  - name: quantlab.server.build_app
+    type: "fastapi.FastAPI"
+    desc: 可直接交给 ASGI 服务器或测试客户端使用的应用。
+contract:
+  - 每个已登记 Module 的目录下有符合格式的 `interface.yaml`,上级 `modules` 中的 `function` 与其自身的 `function` 一致。
+  - 已登记 Module 之间的 `depends` 无循环依赖。读取(adapter→db)与下载(adapter→sync→datasource)分开:下载不阻塞读取。
+  - 只有 `quantlab/datasource` 下的插件访问各数据源 SDK(BaoStock、AKShare;腾讯经 AKShare),只有 `quantlab/db` 访问 DuckDB;其余 Module 经它们的接口取得数据。
+  - 服务只提供查询接口和取消下载任务;数据库文件同一时间只能由一个服务进程打开。
+  - 启动服务时不访问网络,也不启动下载;配置错误或数据库无法打开时启动失败并给出原因。
+depends:
+  - backend/quantlab/config
+  - backend/quantlab/db
+  - backend/quantlab/adapter
+  - backend/quantlab/api
+  - ext:uvicorn
+tests:
+  - "Integration Test:遍历所有登记的 Module,`interface.yaml` 含全部必填字段,`contract` 与 `tests` 非空。"
+  - "Integration Test:上级 `modules` 的 `path` 都存在,`function` 与子 Module 自身一致。"
+  - "Integration Test:所有 `depends` 指向已登记的 Module 或 `ext:`,且依赖图无环。"
+  - "Integration Test:只有 `quantlab/datasource` 下插件的实现直接 import 数据源 SDK(baostock、akshare),只有 `quantlab/db` 的实现直接 import duckdb。"
+  - "Integration Test:用内存数据库和假数据源,经 Adapter 查询日 K、分钟 K:首次取数、再次查询不取数,三种复权结果符合 `quantlab/db` 的约定。"
+  - "Integration Test:build_app 加假数据源,经 HTTP 用 fetch=wait 查询日 K 与分钟 K,首次触发取数、再次查询不取数,三种复权结果正确;应用关闭后数据库已关闭。"
+  - "Integration Test:数据库文件已被另一个进程打开时,build_app 失败并给出原因。"

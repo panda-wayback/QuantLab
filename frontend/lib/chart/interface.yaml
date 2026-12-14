@@ -1,0 +1,30 @@
+name: quantlab.frontend.chart
+function: K 线图与成交量的绘制与交互:时间窗口、拖动与缩放、悬停十字线、点选,需要更多数据时回调通知。
+modules: []
+input:
+  - name: KlineChart(bars, minute, hoverIndex, onHover, generation=0, jump=null, onWindow=null, selectedTime=null, onSelect=null, canLoadOlder/onNeedOlder/olderFailed/pendingOlder, canLoadNewer/onNeedNewer/newerFailed/pendingNewer)
+    type: "bars: List<Bar>(升序);minute: bool;hoverIndex: int|null;onHover: void Function(int?);generation: int;jump: ViewJump|null;onWindow: void Function(DateTime, int)|null;selectedTime: DateTime|null;onSelect: void Function(DateTime?)|null;canLoadOlder/canLoadNewer: bool;onNeedOlder/onNeedNewer: void Function(bool urgent)|null;olderFailed/newerFailed/pendingOlder/pendingNewer: bool"
+    desc: 蜡烛图加成交量柱。generation 变化表示换了数据,窗口回到默认位置;同一代号下 bars 在前面多了若干根,窗口内显示的 K 线保持不变;根数不变(只换了价格)窗口位置和宽度保持不变。jump 是新对象时把窗口移到目标。
+  - name: ViewJump(time, centerCount=null)
+    type: "time: DateTime;centerCount: int|null"
+    desc: 窗口跳转请求:找到第一根不早于 time 的 K 线;centerCount 为空放在窗口最左端、宽度不变,否则放在正中、宽度为该根数。
+  - name: TimeWindow / ChartLayout 与格式化函数
+    type: "纯计算:时间窗口的默认位置、平移、缩放、跳转、居中;价格与成交量到坐标的映射;涨跌色、涨跌幅、成交量简写、时间刻度"
+    desc: 无界面依赖,可直接单元测试。
+output:
+  - name: 绘制
+    type: "蜡烛、成交量柱、价格刻度、时间刻度(日期一行,分钟 K 再加时间一行)、最新价虚线与标签、十字线与标签、选中竖线"
+    desc: 只画窗口内的 K 线;价格与成交量按窗口内数据自动缩放;pendingOlder/pendingNewer 为 true 且窗口贴着该端时,在对应边缘画斜纹占位(宽 36 像素)。
+  - name: 回调
+    type: "onHover、onSelect、onWindow、onNeedOlder/onNeedNewer(urgent)"
+    desc: 窗口离已加载数据的左(右)端不足两个窗口(且不少于 20 根)时调用 onNeedOlder(onNeedNewer),窗口已近到不足半个窗口(且不足 20 根)时参数 urgent 为 true;用户继续往该方向拖动时(含失败后)也会再次回调。
+contract:
+  - 默认窗口最近 120 根,最右一根贴右边;最少 20 根(不足则全部),最多全部;平移与缩放不超出两端。
+  - 拖动数据跟着鼠标走;缩放保持鼠标下那根的位置不变;键盘 ←/→ 平移、↑/↓ 缩放。
+  - 回调只在 canLoadOlder(canLoadNewer)为 true 时发出;olderFailed(newerFailed)为 true 时只在用户拖动时才再次回调。
+  - 本 Module 不访问网络,不依赖数据仓库。
+depends:
+  - ext:flutter
+tests:
+  - 纯计算单元测试:涨跌颜色(平盘为红)、涨跌幅、成交量简写、价格与成交量到屏幕坐标的映射、按位置找最近一根;时间窗口的默认位置、平移与缩放的边界、以指定位置为中心缩放、跳转到指定一根、总根数变化后保持位置;近端判定(不足两个窗口为近,不足半个窗口为紧急)。
+  - 经界面验证:拖动、缩放、键盘、悬停、点选、跳转、补充时窗口内 K 线不跳动(见 frontend 的测试)。

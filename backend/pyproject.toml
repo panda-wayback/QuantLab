@@ -1,0 +1,34 @@
+[project]
+name = "quantlab"
+version = "0.1.0"
+description = "本地优先的股票数据与策略分析系统(后端)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "duckdb>=1.0",
+    "pandas>=2.0",
+    "pydantic>=2.5",
+    "pyyaml>=6.0",
+    "baostock>=0.8.9",
+    "akshare>=1.14",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["quantlab"]
+
+[tool.pytest.ini_options]
+testpaths = ["quantlab", "tests"]
+markers = [
+    "network: 需要访问真实数据源的测试,默认跳过,用 --network 开启",
+]

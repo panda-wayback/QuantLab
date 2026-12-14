@@ -1,0 +1,37 @@
+name: quantlab.datasource.akshare
+function: AKShare(新浪)数据源插件:日 K、复权因子,并声明近期分钟 K 的能力(默认不启用)。
+modules: []
+input:
+  - name: create()
+    type: 无参数
+    desc: 返回 AkshareSource 插件对象(满足 quantlab.datasource 的数据源插件约定,name 为 akshare);不访问网络,不要求 akshare SDK 已安装,首次取数时才导入。
+  - name: AkshareSource.fetch(dataset, **params)
+    type: "dataset: daily_bars | adj_factors | minute_bars;params 见 quantlab.datasource 的「数据集参数」"
+    desc: 按数据集取数,返回标准格式数据;stock_list 不支持,抛 ValueError。
+  - name: AkshareSource.close()
+    type: 无参数
+    desc: 无需释放的资源,调用安全。
+  - name: AkshareSource.capabilities / limits
+    type: "list[Capability] / Limits"
+    desc: 能力声明:daily_bars(单次 ≤ 250 条);adj_factors;minute_bars 的周期 5/15/30/60 各一项,只能取近期(recent_days 分别为 50、160、330、650,不能指定日期,单次 ≤ 250 条)。节制:间隔 2 秒加 0~1 秒随机抖动、重试 2 次、重试等待 5 秒、每分钟 30 次、每天 1000 次;首次被拒绝冷却 60 分钟,反复被拒绝加倍,最长 720 分钟。
+output:
+  - name: AkshareSource.fetch
+    type: pandas.DataFrame
+    desc: 格式同 quantlab.models 校验函数输出的不复权数据,没有数据时为空表。
+contract:
+  - 数据来自新浪(`stock_zh_a_daily`、`stock_zh_a_minute`),不使用东财接口。
+  - 日 K:取不复权价;成交量股、成交额元;换手率由新浪的小数换算为百分比(×100);成交量为 0 的行视为停牌日丢弃。2026-12-12 联网对照:600000 的开高低收、成交量与 BaoStock 一致,成交额只差四舍五入。
+  - 复权因子:用新浪 hfq-factor,转换为 ex_date、factor(后复权因子,自除权日起生效)。**与 BaoStock 的因子口径不同**(600000 实测累计因子 17.39 对 13.37,早期历史相差约 20%),所以因子只能整体来自同一个源,不与 BaoStock 的因子混用。
+  - 分钟 K:新浪只给最近 1970 根,取回后按 start、end 过滤;没有成交额,amount 为空值;时间为该根 K 线的结束时间,北京时间。
+  - 股票代码用 600000.SH 写法;北交所代码抛 ValueError。
+  - 本插件不做限速与重试,由 quantlab.datasource 负责;新浪被限流等错误抛普通异常。
+depends:
+  - backend/quantlab/datasource
+  - backend/quantlab/models
+  - ext:akshare
+  - ext:pandas
+errors: []
+tests:
+  - 用假 akshare SDK:日 K 字段转换(换手率 ×100、成交量为 0 的行丢弃)、复权因子转换、分钟 K 过滤与时间解析正确;返回数据通过 quantlab.models 校验。
+  - stock_list 与北交所代码抛 ValueError;能力声明与 limits 符合接口描述;未安装 SDK 时 create() 与 close() 不报错,首次取数才失败。
+  - Live Test(--network):取 600000.SH 近期日 K 与复权因子,格式正确,日 K 与数据库里 BaoStock 的同日数据价格、成交量一致。

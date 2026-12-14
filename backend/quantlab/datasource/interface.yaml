@@ -1,0 +1,88 @@
+name: quantlab.datasource
+function: 数据源框架:数据源插件的约定与能力声明、按配置加载插件、按能力与优先级选源并在失败时换源、每个源独立的串行请求、限速、频率预算与落盘的冷却。
+modules:
+  - path: baostock
+    function: BaoStock 数据源插件:股票列表、日 K、5/15/30/60 分钟 K、复权因子(不复权价)。
+  - path: akshare
+    function: AKShare(新浪)数据源插件:日 K、复权因子,并声明近期分钟 K 的能力(默认不启用)。
+  - path: tencent
+    function: 腾讯数据源插件(经 AKShare):日 K(不复权价)。
+input:
+  - name: DataSources(settings, plugins=None, now=None, state=None)
+    type: "settings: quantlab.config.Settings;plugins: list[数据源插件]|None(None 表示按 settings.sources 加载);now: Callable[[], datetime]|None(返回北京时间);state: 状态存储|None(见「状态存储约定」)"
+    desc: 创建数据源集合。按 settings.sources 加载插件(每个值是 Python 模块路径,模块提供 create() 返回插件对象);传入 plugins 时直接使用这些插件,选源顺序为传入顺序。创建时不访问网络,也不要求任何数据源 SDK 已安装。state 为 None 时冷却与请求计数只保存在内存。
+  - name: DataSources.fetch(dataset, only=None, **params)
+    type: "dataset: str(stock_list | daily_bars | minute_bars | adj_factors);only: list[str]|None(只在这些名字的源里选);params: symbol、freq、start、end(见「数据集参数」)"
+    desc: 向数据源取一份数据,返回 (data, source_name):data 为插件返回的标准格式数据,source_name 为实际提供数据的源名字。
+  - name: DataSources.max_span_days(dataset, freq=None)
+    type: "dataset: str;freq: int|None"
+    desc: 该数据集每次请求最多覆盖的天数:参与选源的各插件把能力声明里的 max_bars 按周期换算成天数(Capability.span_days),取最小值;都没有声明时返回 None。
+  - name: DataSources.status()
+    type: 无参数
+    desc: 各数据源当前状态。
+  - name: DataSources.primary(dataset)
+    type: "dataset: str"
+    desc: 该数据集优先级里第一个已启用的源名字;没有时为 None。
+  - name: DataSources.close()
+    type: 无参数
+    desc: 关闭所有已创建的插件(调用其 close())。
+  - name: 数据集参数
+    type: "stock_list:无参数;daily_bars:symbol, start, end;minute_bars:symbol, freq, start, end;adj_factors:symbol"
+    desc: symbol 为 600000.SH 写法;start、end 为 date,闭区间。
+  - name: 数据源插件约定
+    type: "对象,属性 name: str、capabilities: list[Capability]、limits: Limits;方法 fetch(dataset, **params) 与 close()"
+    desc: fetch 返回标准格式数据:stock_list 为 list[StockInfo];daily_bars、minute_bars、adj_factors 为格式同 quantlab.models 的 validate_daily_bars、validate_minute_bars、validate_adj_factors 输出的不复权数据;没有数据时返回空表。数据源明确拒绝访问(如被拉黑)时抛 SourceRefusedError,其余故障抛任意异常。
+  - name: Capability(dataset, freqs=None, since=None, recent_days=None, max_bars=None)
+    type: "dataset: str;freqs: tuple[int]|None(只对 minute_bars:支持的周期,None 表示不限);since: date|None(最早可取日期);recent_days: int|None(只能取最近 N 天内的数据);max_bars: int|None(单次请求最多返回的条数)"
+    desc: 能力声明的一项,描述插件对某个数据集能做什么。一个插件声明一组 Capability。
+  - name: Capability.span_days(freq=None)
+    type: "freq: int|None"
+    desc: 由 max_bars 换算出的单次请求最长区间天数,保证区间内的条数不超过 max_bars:daily_bars 为 max_bars×7÷5(向下取整,至少 1);minute_bars 为 max_bars ÷ 每个交易日的条数(240÷freq),至少 1(每个自然日至多一个交易日);max_bars 为 None 或其它数据集返回 None。
+  - name: Limits(request_interval=1.0, request_jitter=0.0, retries=2, retry_wait=5.0, cooldown_minutes=30, max_cooldown_minutes=720, per_minute=None, per_day=None)
+    type: "request_interval: float(秒);request_jitter: float(秒);retries: int;retry_wait: float(秒);cooldown_minutes: int(首次被拒绝的冷却分钟数);max_cooldown_minutes: int(反复被拒绝时加倍冷却的上限);per_minute: int|None(每分钟最多请求次数);per_day: int|None(每个北京时间自然日最多请求次数)"
+    desc: 插件声明的节制参数;settings 里显式配置了 request_interval、retries、retry_wait 时以 settings 为准,其余只由插件声明。
+  - name: 状态存储约定
+    type: "对象,方法 load_source_state(source)->dict|None(含 cooldown_until、refusal_count、last_refused_at)、save_source_state(source, cooldown_until, refusal_count, last_refused_at)、add_source_requests(source, day, n=1)->int、source_requests(source, day)->int"
+    desc: 让冷却与每日请求数落盘、重启后继续生效;quantlab.db.Database 满足此约定,由 Adapter 创建 DataSources 时传入。
+output:
+  - name: DataSources.fetch
+    type: "tuple[数据, str]"
+    desc: 数据与提供它的源名字。
+  - name: DataSources.status
+    type: "dict[str, dict]"
+    desc: "源名字 → {cooldown_until: datetime|None(仍在冷却期内才有值), requests_today: int(今天已向该源发出的请求数,含重试), refusal_count: int(30 天内被拒绝的累计次数)}。"
+contract:
+  - 选源:对一次 fetch,先找出能力声明覆盖本次请求的插件,再按 settings.priority[dataset] 的顺序依次尝试;传入 plugins 时顺序为传入顺序。覆盖的判断:数据集相同;minute_bars 的 freq 在 freqs 内(freqs 为 None 不限);since 不为 None 时请求的 end 不早于 since;recent_days 不为 None 时请求的 start 不早于「今天往前 recent_days 天」。
+  - 换源:某个源取数失败(重试用尽)或处于冷却期,换优先级里的下一个能覆盖的源;全部失败或没有能覆盖的源才抛 SourceError,信息逐个写明各源名字与失败原因;换源时记录 WARNING 日志(含源名字与原因)。
+  - 限速重试:每个源各自节制。相邻两次请求至少间隔 request_interval 秒再加 0~request_jitter 秒的随机抖动;失败按 retries 重试,第 k 次重试前等待 retry_wait×k 秒。request_interval、retries、retry_wait 取 settings 中显式配置的值,未配置(None)时取插件 Limits 的值。同一个源任何时刻只有一个请求在途(串行,不可配置)。
+  - 频率预算:向源每发出一次请求(含重试)计一次;最近 60 秒内已有 per_minute 次,或今天(北京时间自然日)已有 per_day 次时,该源暂时不可用:不访问它,换下一个源,没有别的源时抛 SourceError,信息含「每分钟请求预算已用完」或「今日请求预算已用完」。预算为 None 时不限。有状态存储时每日计数落盘,重启后继续累计。
+  - 暂时不可用:插件抛 SourceUnavailableError(没有真正访问服务器,如距上次登录不足最小间隔)时不重试、不冷却、不计入请求数,换下一个源。
+  - 冷却:源抛 SourceRefusedError 时不重试,该源暂停一段时间并记录 WARNING 日志;第 n 次被拒绝(同一个源 30 天内累计,超过 30 天没有被拒绝则重新从 1 计)暂停 min(cooldown_minutes×2^(n-1), max_cooldown_minutes) 分钟(按 now 计算;max_cooldown_minutes 小于 cooldown_minutes 时以 cooldown_minutes 为上限);暂停期间不访问该源(不发任何请求,包括登录),信息含「数据源拒绝访问,已暂停请求,约 HH:MM 后再试」(不是今天时为「MM-DD HH:MM」);冷却只影响该源,其它源照常使用;冷却结束后下一次请求照常尝试。有状态存储时冷却结束时间与被拒绝次数落盘,重启后继续生效。
+  - only 不为 None 时只在这些名字的源里选(不在启用列表里的名字忽略)。
+  - 插件按需创建 SDK 会话:创建 DataSources 与调用 close() 不要求任何数据源 SDK 已安装;未取过数时 close() 安全。
+  - 新增数据源只需新增一个插件 Module,并在 settings.sources 与 settings.priority 里登记;本 Module 的代码不需要修改。
+  - 多线程调用安全。
+depends:
+  - backend/quantlab/models
+  - backend/quantlab/config
+  - ext:pandas
+errors:
+  - code: SourceError
+    desc: 所有候选数据源都失败、处于冷却期或没有数据源能覆盖本次请求;信息含各源的失败原因。
+  - code: SourceRefusedError
+    desc: 插件用来表示数据源明确拒绝访问(如被拉黑);框架捕获后让该源冷却,最终以 SourceError 报告。
+  - code: SourceUnavailableError
+    desc: 插件用来表示数据源暂时不能用且没有访问服务器(如距上次登录不足最小间隔);框架换下一个源,不重试、不冷却。
+tests:
+  - 假插件 fetch → 按优先级返回第一个能覆盖的源的数据与源名字;优先级外的源 → 不被使用。
+  - 请求的 freq/end/start 超出插件声明的 freqs/since/recent_days → 该源不被选中;无源覆盖 → 抛 SourceError。
+  - 主源重试用尽后 fetch → 换下一个能覆盖的源取到数据,返回其名字并记 WARNING;全部失败 → 抛 SourceError 且信息含各源原因。
+  - 主源抛 SourceRefusedError → 不重试、换备用源;冷却期内无备用源 → 抛含「已暂停请求」的 SourceError;冷却结束后 → 重新尝试该源,不影响其它源。
+  - 冷却结束时间落盘后用同一状态存储新建 DataSources(模拟重启) → 冷却期内仍不访问该源;反复被拒绝 → 冷却时长按声明规则加倍并封顶;30 天无拒绝 → 次数重新计算;冷却结束非当天 → 信息带日期。
+  - per_minute/per_day 用尽 → 换源或抛 SourceError,重试计入请求数,次日重新计数,重启后沿用落盘计数;SourceUnavailableError → 不重试、不冷却、不计数;status() → 反映冷却、当日请求数、被拒绝次数;无状态存储 → 仍可工作。
+  - Capability.span_days / max_span_days → 按声明的 max_bars 换算,多候选源取最小值。
+  - 相邻请求间隔与第 1/2 次重试等待时长 → 遵循 settings 显式配置优先于插件 Limits 的规则。
+  - only 参数 → 只在指定名字的源里选。
+  - 按 settings.sources 加载插件 → 未知源名字报错;创建 DataSources 与 close() → 不要求 SDK 已安装。
+  - 多线程同时调用同一个源 → 请求串行。
+  - "Integration Test:默认配置加载 baostock、akshare 两个真实插件 → 不装 SDK 也能创建与关闭;假 SDK 模拟 BaoStock 被拒绝 → 日 K 与复权因子自动改用 AKShare,分钟 K 仍只走 BaoStock 并报错。"

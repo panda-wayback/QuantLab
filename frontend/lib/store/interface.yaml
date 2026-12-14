@@ -1,0 +1,46 @@
+name: quantlab.frontend.store
+function: K 线数据的唯一入口:管理一段连续的已加载数据、向两端的预加载、本地没有时的后台下载及其进度。
+modules: []
+input:
+  - name: BarStore(api, now=null, onStockLoaded=null, extendGap=2秒, extendFast=500毫秒, pollInterval=500毫秒)
+    type: "api: KlineApi(可替换,换地址时赋新值);now: DateTime Function()|null;onStockLoaded: void Function(Stock)|null;extendGap、extendFast、pollInterval: Duration"
+    desc: 创建数据仓库(ChangeNotifier);now、各时间参数供测试注入。
+  - name: BarStore.query / period / adjust
+    type: "query: String(股票代码或名称,默认 600000);period: Period(默认日 K);adjust: Adjust(默认前复权)"
+    desc: 当前要查看的内容,由界面设置后调用 load。
+  - name: BarStore.load(keepView=false, center=null, from=null)
+    type: "keepView: bool;center: (time, count)|null;from: DateTime|null"
+    desc: 按 query/period/adjust 重新加载一段:默认最近一段;center 为空以外时取以该时间为中心的一段并要求窗口放在正中;from 非空时从该日起取一段并要求放在窗口最左;keepView 只换了复权,按已加载范围重新读取、不转圈。
+  - name: BarStore.extend(older, urgent=false)
+    type: "older: bool(true 向前,false 向后);urgent: bool"
+    desc: 向前或向后预加载一小段;urgent 为 false 只读本地,为 true 且本地没有时才提交下载。
+  - name: BarStore.jumpToYear(year) / years()
+    type: "year: int"
+    desc: 跳转到某年(已加载范围内只发出跳转请求,否则从该年起重新加载);years 为可选年份(数据源最早或上市年份到今年)。
+  - name: BarStore.cancelDownloads() / retryInitialDownload()
+    type: 无参数
+    desc: 取消当前所有下载;重新提交完整加载失败的下载。
+  - name: BarStore.searchStocks(keyword, limit=8)
+    type: "keyword: String"
+    desc: 搜索上市中的股票(经 api)。
+output:
+  - name: BarStore 的状态
+    type: "status: loading|ok|empty|downloading|error;error、errorIsConnection;stock;bars;generation;jump: JumpRequest|null;loadedFrom/loadedTo;reloading;extendingOlder;olderFailed/newerFailed 与 olderError/newerError;initialDownloadError;downloads: List<Download>(种类 initial|older|newer、任务进度、起止);canLoadOlder/canLoadNewer"
+    desc: 状态变化时通知监听者。downloading 表示本地一根都没有且正在下载(或下载失败待重试)。
+contract:
+  - 只保留一段连续的 K 线;每段:日 K 365 天、分钟 K 60 天;以某时间为中心时日 K 前后各 183 天、分钟 K 前后各 30 天;起点不早于数据源最早日期(日 K 2005-01-01、分钟 K 2020-01-01,与上市日取较晚者)。
+  - 用户操作(打开、换周期、跳转)读取用 fetch=background:本地有的立即显示,缺的在后台下载;每次进度变化(已完成小段数增加)重新读同一范围并更新数据,窗口位置不跳;下载失败显示原因,可重试;可取消。
+  - 向前/向后补充的预加载用 fetch=none:本地完整就接入;本地缺失则先不接入、不联网,并记住「该方向需要下载」(此后非 urgent 的补充不再请求);urgent 时才用 fetch=background 提交下载,完成后一次接入整段(不接入不连续的中间结果);下载期间不再请求同方向补充。
+  - 完整加载进行中不补充;同一时间只有一个补充读取;补充失败或耗时不小于 extendFast 时,至少间隔 extendGap 才允许下一次补充,更快的不用等。
+  - 切换股票、周期或重新加载时:旧请求的结果被忽略,旧下载任务被请求取消;只采用最后一次加载的结果。
+  - 加载成功且有数据(含下载过程中第一次出现数据)时通知 onStockLoaded 一次;无数据、失败的不通知。
+  - 查询下载进度只用 GET /sync/tasks/{id};同一时间最多三个任务(完整加载、向前、向后)。
+  - 不依赖界面与图表。
+depends:
+  - frontend/lib/api
+tests:
+  - 本地完整:打开只读一次(fetch=background),没有下载,通知一次 onStockLoaded。
+  - 本地没有:先 downloading,下载好一部分后出现数据(status 为 ok),完成后数据完整且只通知一次。
+  - 完整加载的下载失败:保留原因、status 仍为 downloading,重试提交新任务;取消:发出 DELETE,下载清空。
+  - 预加载:本地有 → 只读 none 并接入、不提交下载;本地没有 → 不联网、再次预加载不重复请求;urgent 才提交下载,期间不再请求同方向,完成后数据接入;下载失败 → olderFailed 与原因,可再次请求。
+  - 切换股票 → 旧任务被取消,旧结果被忽略。

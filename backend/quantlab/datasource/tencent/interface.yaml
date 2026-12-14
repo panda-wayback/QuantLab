@@ -1,0 +1,38 @@
+name: quantlab.datasource.tencent
+function: 腾讯数据源插件(经 AKShare):日 K(不复权价)。
+modules: []
+input:
+  - name: create()
+    type: 无参数
+    desc: 返回 TencentSource 插件对象(满足 quantlab.datasource 的数据源插件约定,name 为 tencent);不访问网络,不要求 akshare 已安装,首次取数时才导入。
+  - name: TencentSource.fetch(dataset, **params)
+    type: "dataset: daily_bars;params: symbol、start、end(见 quantlab.datasource 的「数据集参数」)"
+    desc: 取日 K,返回标准格式数据。
+  - name: TencentSource.close()
+    type: 无参数
+    desc: 无需释放的资源,可重复调用。
+  - name: TencentSource.capabilities / limits
+    type: "list[Capability] / Limits"
+    desc: 能力声明:daily_bars(全部历史,单次 ≤ 250 条)。节制:间隔 2 秒加 0~1 秒随机抖动、重试 2 次、重试等待 5 秒、每分钟 30 次、每天 1000 次;首次被拒绝冷却 60 分钟,反复被拒绝加倍,最长 720 分钟。
+output:
+  - name: TencentSource.fetch
+    type: pandas.DataFrame
+    desc: 格式同 quantlab.models.validate_daily_bars 输出的不复权日 K;没有数据时为空表。
+contract:
+  - 价格为不复权价,成交量单位股,成交额单位元(2024 年 1~2 月 600000.SH 与 BaoStock 逐日对照一致);停牌日(成交量为 0)不返回行。
+  - 换手率不提供(为空):腾讯只给 4 位小数的小数形式(如 0.0008,实际约 0.0752%),精度不够。
+  - 股票代码用 600000.SH 写法;北交所代码、其它数据集抛 ValueError。
+  - AKShare 的腾讯接口按年份内部分页,所以单次请求限制在 250 条(约 350 个自然日),内部最多发 2 次 HTTP 请求。
+  - 本插件不做限速与重试,由 quantlab.datasource 负责。
+depends:
+  - backend/quantlab/datasource
+  - backend/quantlab/models
+  - ext:akshare
+  - ext:pandas
+errors:
+  - code: ValueError
+    desc: 北交所代码或不支持的数据集。
+tests:
+  - 用假 akshare:日 K 字段转换、停牌日过滤、换手率为空;返回数据通过 quantlab.models 校验;深市代码转换;其它数据集与北交所代码抛 ValueError。
+  - 能力声明与 limits 符合接口描述;未安装 SDK 时 create() 与 close() 不报错,首次取数才失败。
+  - Live Test(--network):用真实腾讯接口取 600000.SH 的日 K,价格、成交量、成交额与 BaoStock 一致。
