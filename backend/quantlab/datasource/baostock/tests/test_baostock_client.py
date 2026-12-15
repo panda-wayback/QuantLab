@@ -10,6 +10,8 @@ from quantlab.datasource import SourceRefusedError, SourceUnavailableError
 from quantlab.models import (
     ADJ_FACTOR_COLUMNS,
     DAILY_BAR_COLUMNS,
+    DAILY_STATUS_COLUMNS,
+    TRADE_CALENDAR_COLUMNS,
     MINUTE_BAR_COLUMNS,
 )
 
@@ -65,6 +67,9 @@ class StubBaostock(types.ModuleType):
 
     def query_stock_basic(self, **kw):
         return self._answer("query_stock_basic", kw)
+
+    def query_trade_dates(self, **kw):
+        return self._answer("query_trade_dates", kw)
 
 
 @pytest.fixture
@@ -347,13 +352,60 @@ def live():
     src.close()
 
 
+STATUS_FIELDS = ["date", "code", "tradestatus", "isST", "peTTM", "pbMRQ", "psTTM", "pcfNcfTTM"]
+
+
+def test_trade_calendar_mapping(stub):
+    stub.responses["query_trade_dates"] = [
+        ResultSet(["calendar_date", "is_trading_day"], [["2024-01-01", "0"], ["2024-01-02", "1"]])
+    ]
+    df = make_source().fetch("trade_calendar")
+    assert list(df.columns) == TRADE_CALENDAR_COLUMNS
+    assert list(df["is_trading"]) == [False, True]
+    assert list(df["trade_date"].dt.strftime("%Y-%m-%d")) == ["2024-01-01", "2024-01-02"]
+    _, kw = [c for c in stub.calls if c[0] == "query_trade_dates"][0]
+    assert kw["start_date"] == "1990-12-19"
+
+
+def test_daily_status_mapping_keeps_suspended_days(stub):
+    stub.responses["query_history_k_data_plus"] = [
+        ResultSet(
+            STATUS_FIELDS,
+            [
+                ["2024-01-02", "sh.600000", "1", "0", "5.1", "0.5", "1.2", "3.3"],
+                ["2024-01-03", "sh.600000", "0", "1", "", "", "", ""],  # 停牌且 ST,估值为空
+            ],
+        )
+    ]
+    df = make_source().fetch("daily_status", symbol=SYM, start=date(2024, 1, 1), end=date(2024, 1, 31))
+    assert list(df.columns) == DAILY_STATUS_COLUMNS
+    assert len(df) == 2  # 停牌日也返回
+    assert list(df["is_st"]) == [False, True]
+    assert list(df["trade_status"]) == [True, False]
+    assert df.iloc[0]["pe_ttm"] == 5.1 and df.iloc[0]["pcf_ttm"] == 3.3
+    assert pd.isna(df.iloc[1]["pe_ttm"])
+    assert (df["symbol"] == SYM).all()
+    _, kw = [c for c in stub.calls if c[0] == "query_history_k_data_plus"][0]
+    assert kw["frequency"] == "d" and kw["adjustflag"] == "3"
+    assert "isST" in kw["fields"] and "peTTM" in kw["fields"]
+
+
+def test_daily_status_rejects_bj(stub):
+    with pytest.raises(ValueError):
+        make_source().fetch("daily_status", symbol="920000.BJ", start=date(2024, 1, 1), end=date(2024, 1, 2))
+
+
 def test_plugin_declares_capabilities_and_limits():
     from datetime import date
 
     src = create()
     assert src.name == "baostock"
     caps = {c.dataset: c for c in src.capabilities}
-    assert set(caps) == {"stock_list", "daily_bars", "minute_bars", "adj_factors"}
+    assert set(caps) == {
+        "stock_list", "trade_calendar", "daily_bars", "daily_status", "minute_bars", "adj_factors"
+    }
+    assert caps["daily_bars"].bulk_bars == 10000 and caps["daily_status"].bulk_bars == 10000
+    assert caps["daily_status"].max_bars == 250 and caps["daily_status"].since == date(1990, 12, 19)
     assert caps["daily_bars"].max_bars == 250 and caps["daily_bars"].since == date(1990, 12, 19)
     assert caps["daily_bars"].span_days() == 350
     assert [caps["minute_bars"].span_days(f) for f in (5, 15, 30, 60)] == [5, 15, 31, 62]

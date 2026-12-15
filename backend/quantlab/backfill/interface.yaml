@@ -1,0 +1,95 @@
+name: quantlab.backfill
+function: 后台补全:登记各数据集的补全单元,规划缺口并以低优先级提交下载,失败重试,暂停与继续,统计整体、数据集与股票的补全进度。
+modules: []
+input:
+  - name: BackfillService(db, sync, settings, now=None)
+    type: "db: quantlab.db.Database;sync: quantlab.sync.SyncService;settings: quantlab.config.Settings;now: Callable[[], datetime]|None(返回北京时间,None 表示系统当前时间)"
+    desc: 创建补全服务;此时不访问网络,不启动后台线程,不读写数据库。
+  - name: BackfillService.start()
+    type: 无参数
+    desc: 启动后台规划线程:把上次异常退出时处于进行中的单元改回待办,读取保存的暂停开关,之后持续规划并提交补全任务,直到全部完成或 stop。重复调用无副作用。
+  - name: BackfillService.stop()
+    type: 无参数
+    desc: 停止规划线程并取消排队中的补全任务;进行中的任务取完当前小段后停止;之后可再次 start。
+  - name: BackfillService.pause()
+    type: 无参数
+    desc: 暂停补全并保存开关(重启后保持暂停);用户查看产生的下载不受影响;返回操作后的状态,同 status()。
+  - name: BackfillService.resume()
+    type: 无参数
+    desc: 继续补全并保存开关;返回操作后的状态,同 status()。
+  - name: BackfillService.retry(dataset=None, key=None)
+    type: "dataset: str|None;key: str|None(都为 None 表示全部失败与已放弃的单元)"
+    desc: 把失败与已放弃的单元重新排入补全,已尝试次数清零。
+  - name: BackfillService.status()
+    type: 无参数
+    desc: 整体状态与进度。
+  - name: BackfillService.datasets()
+    type: 无参数
+    desc: 各数据集的进度,按补全先后排列。
+  - name: BackfillService.stocks(keyword=None, status=None, board=None, limit=50, offset=0)
+    type: "keyword: str|None(代码或名称包含);status: done|running|queued|failed|None;board: 主板|创业板|科创板|北交所|None;limit: int;offset: int"
+    desc: 分页列出全市场股票(含退市)的补全状态,按股票代码升序。
+  - name: BackfillService.stock_detail(symbol)
+    type: "symbol: str(任意可识别写法)"
+    desc: 一只股票各数据集的补全情况。
+  - name: BackfillService.failures(limit=50, offset=0)
+    type: "limit: int;offset: int"
+    desc: 分页列出失败与已放弃的单元,最近更新的在前。
+  - name: BackfillService.sources()
+    type: 无参数
+    desc: 各数据源当前状态。
+output:
+  - name: BackfillService.status
+    type: "BackfillStatus(state: idle|running|paused|cooling|done;total: int;done: int;running: int;pending: int;failed: int(含已放弃);eta_seconds: int|None;retry_at: datetime|None)"
+    desc: "state:idle 为尚未登记任何单元,running 为补全中,paused 为已暂停,cooling 为所有待办单元都在等数据源冷却结束(retry_at 为最早恢复时间),done 为全部单元完成;total 等为单元数,不含快照型的每日更新;eta_seconds 按最近完成速度估算,速度未知时为 None。"
+  - name: BackfillService.datasets
+    type: "list[DatasetProgress(dataset: str, label: str, total: int, done: int, running: int, pending: int, failed: int)]"
+    desc: 本期的数据集依次为 stock_list、trade_calendar、adj_factors、daily、daily_status;没有登记过单元的数据集 total 为 0。
+  - name: BackfillService.stocks
+    type: "tuple[list[StockRow], int]"
+    desc: "(当前页, 符合条件的总数);StockRow(symbol, name, exchange, board, list_status, status: done|running|queued|failed, done: int, total: int, daily_progress: float|None):daily_progress 为日 K 已获取的天数占应有天数的比例(0~1),没有日 K 单元时为 None。"
+  - name: BackfillService.stock_detail
+    type: "StockDetail(symbol, name, status, units: list[UnitInfo], daily_progress: float|None)"
+    desc: units 为该股票各数据集的单元(状态、尝试次数、错误)。
+  - name: BackfillService.failures
+    type: "tuple[list[UnitInfo], int]"
+    desc: "(当前页, 总数);UnitInfo 含 dataset、key、state(failed 或 gave_up)、attempts、error、next_try_at、updated_at。"
+  - name: BackfillService.retry
+    type: int
+    desc: 被重新排入的单元数。
+  - name: BackfillService.sources
+    type: "dict[str, dict]"
+    desc: 同 quantlab.datasource.DataSources.status。
+contract:
+  - 补全以「单元」为单位:stock_list、trade_calendar 各一个全局单元;adj_factors、daily、daily_status 对股票列表里的每只股票(含退市)各一个单元。单元状态保存在数据库,重启后接着补,不重来;已有数据的区间不重复下载(由 sync 按已获取记录计算缺口)。
+  - 顺序:数据集依次为 stock_list、trade_calendar、adj_factors、daily、daily_status;同一数据集内先在市股票、后退市股票,各自按代码升序。股票列表为空时只有 stock_list 与 trade_calendar 两个单元;stock_list 完成后登记各股票的单元,之后至少每小时检查一次股票列表,新股票登记为新单元。
+  - 应补范围:daily 与 daily_status 的单元补 [上市日(没有时为 1990-12-19), 最近已收盘交易日],最近已收盘交易日的判定同 quantlab.adapter(当前时间的小时数不小于 settings.close_hour 为今天,否则为昨天);时间方向由 sync 保证为先最近后更早。缺口为空时单元直接完成。
+  - 滚动提交:同时在 sync 排队或进行的补全任务不超过 settings.backfill_batch 个;每有一个结束就补充下一批。提交的任务一律为 backfill 优先级,不会挤占用户任务;补全不直接访问数据源。
+  - 暂停:pause 后不再提交新任务并让 sync 暂停补全,重启后保持;resume 后继续。暂停期间 status().state 为 paused。
+  - 单元结果:任务 done → 单元 done;任务因 retry_after 不为 None 失败(数据源冷却或预算用完)→ 单元为 failed,next_try_at 取 retry_after,**不计尝试次数**;其它失败 → 尝试次数加 1,未超过 settings.backfill_max_attempts 时单元为 failed,next_try_at 为现在加 settings.backfill_retry_hours 中对应的小时数(第 n 次失败取第 n 项,不足取最后一项),超过则为 gave_up,不再自动重试,只能经 retry 重新排入;任务被取消(暂停、stop)→ 单元回到 pending。
+  - 数据源没有数据的区间(如上市之前)由 sync 记为已获取,单元完成,不算失败。
+  - 单个单元失败不影响其它单元;全部待办单元都在等冷却结束时 state 为 cooling。
+  - 整体进度只统计本期登记的单元;eta_seconds 按最近 10 分钟内单元完成的速度外推,最近没有完成任何单元时为 None。
+  - 补全完成后(state 为 done)线程仍在,但没有任务可提交;每日增量与快照不属于本期接口。
+  - stop 后不再访问 sync;多线程调用安全,查询方法不阻塞于下载。
+depends:
+  - backend/quantlab/db
+  - backend/quantlab/sync
+  - backend/quantlab/models
+  - backend/quantlab/config
+errors:
+  - code: StockNotFoundError
+    desc: stock_detail 的股票不在股票列表中。
+  - code: InvalidSymbolError
+    desc: 股票代码无法识别(来自 quantlab.models)。
+tests:
+  - 注入假 sync 与内存库:start 后先提交 stock_list 与 trade_calendar 任务;stock_list 完成后登记各股票的 adj_factors、daily、daily_status 单元,顺序为先在市后退市、各自按代码;同时排队的任务不超过 backfill_batch,结束一个再补一个。
+  - 任务 done → 单元 done,datasets() 与 status() 的计数同步;缺口为空 → 单元直接完成;全部完成 → state 为 done。
+  - 任务失败 → 单元 failed 并带原因与下次重试时间,按 backfill_retry_hours 逐次加长,超过 backfill_max_attempts → gave_up 且不再自动提交;retry → 回到待办,次数清零。
+  - 任务因数据源冷却失败(retry_after 有值)→ 不计次数,next_try_at 等于 retry_after;所有待办单元都在等待 → state 为 cooling 且 retry_at 正确。
+  - pause → 不再提交新任务,重启(新建服务、同一数据库)后仍为暂停;resume → 继续提交;任务被取消 → 单元回到待办。
+  - 重启(新建服务、同一数据库,上次有进行中的单元)→ 进行中的单元回到待办,已完成的单元不重做。
+  - stocks / stock_detail / failures → 过滤(关键字、状态、板块)、分页、排序、daily_progress 正确;股票不存在抛 StockNotFoundError。
+  - 补全任务全部以 backfill 优先级提交,daily 与 daily_status 的范围为 [上市日, 最近已收盘交易日];start 重复调用 → 不重复提交;stop 后不再提交并取消排队任务。
+  - 新上市股票出现在股票列表后 → 登记为新单元并补全。
+  - eta_seconds → 最近有完成时为估算值,没有时为 None。

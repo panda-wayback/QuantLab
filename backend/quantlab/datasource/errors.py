@@ -2,7 +2,15 @@ from __future__ import annotations
 
 
 class SourceError(RuntimeError):
-    """所有候选数据源都失败、处于冷却期或没有数据源能覆盖本次请求。"""
+    """所有候选数据源都失败、处于冷却期或没有数据源能覆盖本次请求。
+
+    retry_after:所有候选源都因冷却或请求预算用完而没有真正失败时,最早可再试的时间(北京时间);
+    只要有源真的被访问过并失败,或没有源能覆盖,为 None。
+    """
+
+    def __init__(self, message: str = "", retry_after=None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class SourceRefusedError(RuntimeError):

@@ -156,6 +156,55 @@ def test_max_span_days_is_minimum_over_candidates():
     assert h.max_span_days("adj_factors") is None
 
 
+# ---- 按实际选中的源分段 ----
+
+
+def test_plan_chunks_by_the_source_that_will_be_used():
+    """分段按真正会用的那个源的长度切,不受其它候选源拖累。"""
+    a = Plugin("a", [Capability("daily_bars", max_bars=250, bulk_bars=10000)])
+    b = Plugin("b", [Capability("daily_bars", max_bars=250)])  # 备用源只声明小段
+    h = hub(a, b)
+    # 补全走大段:a 声明 10000 条 → 14000 天,整个区间一段
+    chunks = h.plan("daily_bars", date(1999, 11, 10), date(2026, 12, 12), bulk=True)
+    assert chunks == [("a", date(1999, 11, 10), date(2026, 12, 12))]
+    # 用户小段:a 声明 250 条 → 350 天
+    chunks = h.plan("daily_bars", date(1999, 11, 10), date(2021, 1, 1))
+    assert len(chunks) > 1
+    assert all(c[0] == "a" for c in chunks)
+    assert chunks[0][1] == date(1999, 11, 10) and chunks[-1][2] == date(2021, 1, 1)
+    # 首尾相接,不重不漏
+    for (n1, s1, e1), (n2, s2, e2) in zip(chunks, chunks[1:]):
+        assert e1 + timedelta(days=1) == s2
+
+
+def test_plan_uses_next_source_after_excluding_the_first():
+    a = Plugin("a", [Capability("daily_bars", max_bars=250)])
+    b = Plugin("b", [Capability("daily_bars", max_bars=100)])
+    h = hub(a, b)
+    # 排除 a 后用 b:b 声明 100 条 → 140 天
+    chunks = h.plan("daily_bars", date(2024, 1, 1), date(2024, 12, 31), exclude=["a"])
+    assert all(c[0] == "b" for c in chunks)
+    assert len(chunks) == 3  # 366 天 / 140 天
+
+
+def test_plan_respects_capability_coverage():
+    a = Plugin("a", [Capability("minute_bars", freqs=(5,), max_bars=960)])
+    h = hub(a)
+    assert h.plan("minute_bars", date(2024, 1, 1), date(2024, 2, 1), freq=5) != []
+    assert h.plan("minute_bars", date(2024, 1, 1), date(2024, 2, 1), freq=60) == []
+
+
+def test_span_days_for_returns_that_source_own_limit():
+    a = Plugin("a", [Capability("daily_bars", max_bars=250, bulk_bars=10000)])
+    b = Plugin("b", [Capability("daily_bars", max_bars=100)])
+    h = hub(a, b)
+    assert h.span_days_for("daily_bars", "a") == 350
+    assert h.span_days_for("daily_bars", "a", bulk=True) == 14000
+    assert h.span_days_for("daily_bars", "b") == 140
+    assert h.span_days_for("daily_bars", "b", bulk=True) == 140
+    assert h.span_days_for("daily_bars", "不存在") is None
+
+
 # ---- 换源 ----
 
 
@@ -469,3 +518,115 @@ def test_span_days_conversion_keeps_bars_within_max():
     assert Capability("minute_bars", max_bars=10).span_days(5) == 1  # 至少 1 天
     assert Capability("daily_bars").span_days() is None  # 没有声明 max_bars
     assert Capability("stock_list", max_bars=100).span_days() is None
+
+
+# ---- 补全:新数据集、大段、低优先级、可再试时间 ----
+
+
+def test_new_datasets_route_by_priority_and_fallback():
+    a = Plugin("a", [Capability("trade_calendar")], behavior=lambda d, **p: (_ for _ in ()).throw(RuntimeError("x")))
+    b = Plugin("b", [Capability("trade_calendar"), Capability("daily_status", max_bars=250, bulk_bars=10000)])
+    h = hub(a, b)
+    data, src = h.fetch("trade_calendar")
+    assert (data, src) == ("b:trade_calendar", "b")
+    data, src = h.fetch("daily_status", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    assert src == "b"
+
+
+def test_max_span_days_bulk_uses_bulk_bars_and_falls_back():
+    p = Plugin("a", [Capability("daily_bars", max_bars=250, bulk_bars=10000)])
+    h = hub(p)
+    assert h.max_span_days("daily_bars") == 250 * 7 // 5
+    assert h.max_span_days("daily_bars", bulk=True) == 10000 * 7 // 5
+    q = hub(daily("b"))
+    assert q.max_span_days("daily_bars", bulk=True) == q.max_span_days("daily_bars")
+    assert Capability("daily_status", max_bars=250, bulk_bars=1000).span_days(bulk=True) == 1400
+    assert Capability("trade_calendar").span_days(bulk=True) is None
+
+
+def test_low_priority_waits_extra_without_delaying_user_requests():
+    p = Plugin("a", [Capability("daily_bars", max_bars=261)])
+    h = hub(p, backfill_extra_interval=0.4)
+    t = time.monotonic()
+    h.fetch("daily_bars", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    assert time.monotonic() - t < 0.2  # 普通请求不多等
+
+    done = {}
+
+    def low():
+        h.fetch("daily_bars", low_priority=True, symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+        done["low"] = time.monotonic() - t0
+
+    t0 = time.monotonic()
+    th = threading.Thread(target=low)
+    th.start()
+    time.sleep(0.05)
+    t1 = time.monotonic()
+    h.fetch("daily_bars", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    assert time.monotonic() - t1 < 0.2  # 用户请求不被补全的额外等待挡住
+    th.join()
+    assert done["low"] >= 0.35
+
+
+def test_retry_after_set_when_all_sources_cooling_or_budget():
+    def refuse(dataset, **p):
+        raise SourceRefusedError("blocked")
+
+    p = Plugin("a", [Capability("daily_bars", max_bars=261)], behavior=refuse,
+               limits=Limits(request_interval=0, retries=0, retry_wait=0, cooldown_minutes=30))
+    h = hub(p)
+    with pytest.raises(SourceError) as e1:
+        h.fetch("daily_bars", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    assert e1.value.retry_after == T0 + timedelta(minutes=30)
+    with pytest.raises(SourceError) as e2:  # 冷却期内没有访问
+        h.fetch("daily_bars", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    assert e2.value.retry_after == T0 + timedelta(minutes=30)
+    assert len(p.calls) == 1
+
+
+def test_retry_after_none_when_a_source_really_failed_or_nothing_covers():
+    def boom(dataset, **p):
+        raise RuntimeError("boom")
+
+    def refuse(dataset, **p):
+        raise SourceRefusedError("blocked")
+
+    lim = Limits(request_interval=0, retries=0, retry_wait=0)
+    a = Plugin("a", [Capability("daily_bars", max_bars=261)], behavior=refuse, limits=lim)
+    b = Plugin("b", [Capability("daily_bars", max_bars=261)], behavior=boom, limits=lim)
+    h = hub(a, b)
+    with pytest.raises(SourceError) as e:
+        h.fetch("daily_bars", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    assert e.value.retry_after is None
+    with pytest.raises(SourceError) as e2:
+        h.fetch("minute_bars", symbol="600000.SH", freq=5, start=date(2024, 1, 1), end=date(2024, 2, 1))
+    assert e2.value.retry_after is None
+
+
+def test_retry_after_for_daily_and_minute_budget():
+    lim = Limits(request_interval=0, retries=0, retry_wait=0, per_day=1)
+    p = Plugin("a", [Capability("daily_bars", max_bars=261)], limits=lim)
+    h = hub(p)
+    h.fetch("daily_bars", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    with pytest.raises(SourceError) as e:
+        h.fetch("daily_bars", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    assert e.value.retry_after == datetime(2024, 3, 2, 0, 0)  # 次日零点(北京时间)
+
+    lim2 = Limits(request_interval=0, retries=0, retry_wait=0, per_minute=1)
+    q = Plugin("b", [Capability("daily_bars", max_bars=261)], limits=lim2)
+    h2 = hub(q)
+    h2.fetch("daily_bars", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    with pytest.raises(SourceError) as e2:
+        h2.fetch("daily_bars", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    assert T0 < e2.value.retry_after <= T0 + timedelta(seconds=61)
+
+
+def test_ordinary_failure_has_no_retry_after():
+    def boom(dataset, **p):
+        raise RuntimeError("boom")
+
+    p = Plugin("a", [Capability("daily_bars", max_bars=261)], behavior=boom)
+    h = hub(p)
+    with pytest.raises(SourceError) as e:
+        h.fetch("daily_bars", symbol="600000.SH", start=date(2024, 1, 1), end=date(2024, 2, 1))
+    assert e.value.retry_after is None

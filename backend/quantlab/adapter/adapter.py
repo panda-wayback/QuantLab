@@ -49,6 +49,7 @@ class Adapter:
         settings: Settings,
         sources=None,
         now: Callable[[], datetime] | None = None,
+        sync: SyncService | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -60,7 +61,8 @@ class Adapter:
         else:
             plugins = list(sources) if isinstance(sources, (list, tuple)) else [sources]
             self._sources = DataSources(settings, plugins=plugins, now=self._now, state=db)
-        self._sync = SyncService(db, self._sources, settings, unknown_source=UNKNOWN_SOURCE)
+        self._owns_sync = sync is None  # 传入的 sync 与数据源由创建者关闭
+        self._sync = sync or SyncService(db, self._sources, settings, unknown_source=UNKNOWN_SOURCE)
         self._stock_lock = threading.Lock()
 
     # ------------------------------------------------------------ 对外
@@ -149,17 +151,21 @@ class Adapter:
         return BarsResult(bars, missing, tasks)
 
     def get_task(self, task_id: int) -> TaskInfo | None:
-        return self._sync.get(task_id)
+        info = self._sync.get(task_id)
+        return info if info is not None and info.priority == "user" else None
 
     def list_tasks(self) -> list[TaskInfo]:
-        return self._sync.list()
+        return self._sync.list("user")
 
     def cancel_task(self, task_id: int) -> TaskInfo | None:
+        if self.get_task(task_id) is None:
+            return None
         return self._sync.cancel(task_id)
 
     def close(self) -> None:
-        self._sync.close()
-        self._sources.close()
+        if self._owns_sync:
+            self._sync.close()
+            self._sources.close()
 
     # ------------------------------------------------------------ 内部
     @staticmethod

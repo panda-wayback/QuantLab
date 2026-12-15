@@ -2,9 +2,9 @@ name: quantlab.adapter
 function: 统一取数入口:读取只看本地数据库并报告缺失区间,缺的部分按 fetch 模式不取、后台下载或等待下载完成;返回股票列表、日 K 与分钟 K 及下载任务状态。
 modules: []
 input:
-  - name: Adapter(db, settings, sources=None, now=None)
-    type: "db: quantlab.db.Database;settings: quantlab.config.Settings;sources: quantlab.datasource.DataSources|数据源插件|list[数据源插件]|None(None 表示按 settings.sources 与 settings.priority 加载);now: Callable[[], datetime]|None(返回北京时间,None 表示系统当前时间)"
-    desc: 创建取数入口;此时不访问网络,也不要求任何数据源 SDK 已安装。传入单个插件或插件列表时,按传入顺序作为选源顺序;sources 和 now 供测试注入。
+  - name: Adapter(db, settings, sources=None, now=None, sync=None)
+    type: "db: quantlab.db.Database;settings: quantlab.config.Settings;sources: quantlab.datasource.DataSources|数据源插件|list[数据源插件]|None(None 表示按 settings.sources 与 settings.priority 加载);now: Callable[[], datetime]|None(返回北京时间,None 表示系统当前时间);sync: quantlab.sync.SyncService|None(与调用方共用的下载服务,None 表示自己创建)"
+    desc: 创建取数入口;此时不访问网络,也不要求任何数据源 SDK 已安装。传入单个插件或插件列表时,按传入顺序作为选源顺序;sources 和 now 供测试注入。传入 sync 时,sources 必须是创建该 sync 时用的同一个 DataSources;Adapter 提交的下载任务都是用户优先级。
   - name: Adapter.get_stocks(status=None, exchange=None, keyword=None, limit=None, offset=0)
     type: "status: 'L'|'D'|None;exchange: 'SH'|'SZ'|None;keyword: str|None;limit: int|None;offset: int"
     desc: 查询 A 股股票列表,参数含义同 quantlab.db.Database.list_stocks。
@@ -25,16 +25,16 @@ input:
     desc: 读取分钟 K 并报告缺失与下载任务。
   - name: Adapter.get_task(task_id)
     type: "task_id: int"
-    desc: 查询后台下载任务。
+    desc: 查询后台下载任务(只含用户查看产生的任务,不含后台补全任务)。
   - name: Adapter.list_tasks()
     type: 无参数
-    desc: 全部下载任务。
+    desc: 全部用户下载任务(不含后台补全任务)。
   - name: Adapter.cancel_task(task_id)
     type: "task_id: int"
     desc: 取消下载任务(排队中立即取消,进行中取完当前一小段即停)。
   - name: Adapter.close()
     type: 无参数
-    desc: 停止后台下载并关闭数据源集合;不关闭传入的 db。
+    desc: 停止后台下载并关闭数据源集合;不关闭传入的 db;传入了 sync 时,不关闭 sync 与对应的数据源集合(由创建者关闭)。
 output:
   - name: Adapter.get_stocks
     type: "list[quantlab.models.StockInfo],按股票代码升序"
@@ -47,7 +47,7 @@ output:
     desc: bars 只来自本地数据库;fetch='wait' 时 missing 为空。
   - name: Adapter.get_task / Adapter.list_tasks / Adapter.cancel_task
     type: "quantlab.sync.TaskInfo | None | list[TaskInfo]"
-    desc: 任务状态;任务不存在时 get_task、cancel_task 返回 None。
+    desc: 任务状态;任务不存在、或是后台补全任务时 get_task、cancel_task 返回 None(补全任务只能经补全接口暂停)。
   - name: Adapter.get_daily_bars
     type: "pandas.DataFrame,格式同 quantlab.models.validate_daily_bars 的输出,按 trade_date 升序"
     desc: 日 K;区间内没有数据时为只有列定义的空表。
@@ -105,13 +105,14 @@ tests:
   - 数据源前两次失败第三次成功 → retries 足够则成功、不足则抛 SourceError;请求间隔与重试等待时长 → 遵循 settings 配置。
   - 缺失部分所需请求数超过 max_fetch_requests → 抛 RangeTooLargeError 且不访问数据源;恰好等于上限 → 允许;已取部分不计入。
   - 分钟 K 起点受上市日限制 → 上市日之前的区间不请求。
-  - 取数按声明的 max_span_days 分段,首尾相接不遗漏;每次补取只取一次复权因子。
+  - 取数按实际会用到的那一个源声明的单次最大区间分段,首尾相接不遗漏;每次补取只取一次复权因子。
   - 唯一数据源被拒绝 → 不重试,抛含「已暂停请求」的 SourceError;冷却期内 → 不访问数据源直接报错,库内数据仍可查;冷却结束后 → 重新尝试。
   - 两个数据源:主源失败/被拒绝 → 改用备用源取数并记其名字;主源冷却期间 → 直接走备用源;主源恢复后 → 后续段回到主源。
   - 库内已有主源因子时主源刷新失败 → 不改用备用源,保留旧因子;库内无因子且主源失败 → 用备用源因子并记其来源,之后只向备用源刷新。
   - 取数失败 → 抛 SourceError,失败区间不记为已获取,数据源恢复后重新查询成功。
   - 多线程同时查询同一股票同一区间 → 数据源只被请求一次。
   - fetch='none' → 不访问数据源、不创建任务,返回本地已有的数据与 missing;fetch='background' → 立即返回本地数据,缺的部分得到任务,等任务结束后再读为完整;源很慢时调用也不阻塞;fetch='wait' → missing 与 tasks 为空,取数失败抛 SourceError;fetch 非法抛 ValueError;background 的范围过大抛 RangeTooLargeError。
-  - get_task/list_tasks/cancel_task → 返回任务状态,不存在的任务返回 None。
+  - get_task/list_tasks/cancel_task → 返回任务状态,不存在的任务返回 None;共用的 sync 里有补全任务时 → list_tasks 不含它们,get_task/cancel_task 对它们返回 None。
+  - 传入共用的 sync → Adapter 提交的任务为用户优先级且排在补全任务之前;close() 不关闭共用的 sync 与数据源集合。
   - 创建 Adapter 与 close() → 不要求 SDK 已安装。
   - "Live Test(--network):默认配置(BaoStock 为主)查询 600000.SH 日 K/分钟 K/复权因子 → 格式正确,qfq 不高于 none,hfq 不低于 none。"

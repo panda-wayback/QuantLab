@@ -10,6 +10,7 @@ import yaml
 from quantlab.adapter import Adapter
 from quantlab.adapter.tests.fake_source import FakeSource
 from quantlab.config import Settings
+from quantlab.datasource import Capability
 from quantlab.db import Database
 from quantlab.models import (
     DAILY_BAR_COLUMNS,
@@ -184,7 +185,7 @@ def test_adapter_and_db_chain_with_fake_source():
 def test_default_config_loads_real_plugins_without_sdks(monkeypatch):
     import sys
 
-    from quantlab.datasource import DataSources
+    from quantlab.datasource import Capability, DataSources
 
     monkeypatch.setitem(sys.modules, "baostock", None)
     monkeypatch.setitem(sys.modules, "akshare", None)
@@ -198,7 +199,7 @@ def test_baostock_refused_falls_back_to_akshare_for_daily_and_factors(monkeypatc
     import sys
     import types
 
-    from quantlab.datasource import SourceError
+    from quantlab.datasource import Capability, SourceError
 
     bs = types.ModuleType("baostock")
     bs.login = lambda: types.SimpleNamespace(error_code="10001011", error_msg="黑名单用户")
@@ -244,7 +245,7 @@ def test_default_chunking_keeps_frontend_ranges_within_request_cap():
     """前端一次最多请求:日 K 约 1 年、分钟 K 约 2 个月;按各源每次 250 条分段后,不超过默认请求上限。"""
     import math
 
-    from quantlab.datasource import DataSources
+    from quantlab.datasource import Capability, DataSources
 
     s = Settings()
     hub = DataSources(s)
@@ -387,3 +388,40 @@ def test_main_fails_with_reason_on_bad_config(capsys):
 
     assert main(["--config", "/no/such/file.yaml"]) == 1
     assert "启动失败" in capsys.readouterr().err
+
+
+def test_build_app_backfill_runs_and_control_works(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from quantlab.server import build_app
+
+    db_path = tmp_path / "q.duckdb"
+    src = _fake_source()
+    src.capabilities = [
+        Capability("stock_list"),
+        Capability("trade_calendar"),
+        Capability("daily_bars", max_bars=261, bulk_bars=2610),
+        Capability("daily_status", max_bars=261, bulk_bars=2610),
+        Capability("minute_bars", freqs=(5,), max_bars=960),
+        Capability("adj_factors"),
+    ]
+    src.calendar = pd.DataFrame({"trade_date": ["2024-01-01", "2024-01-02"], "is_trading": [False, True]})
+    app = build_app(
+        Settings(db_path=db_path, retries=0, request_interval=0, backfill_extra_interval=0),
+        sources=src,
+    )
+    with TestClient(app) as client:
+        # 补全已随服务启动:状态接口可用
+        st = client.get("/backfill/status").json()
+        assert st["state"] in ("running", "done") and st["total"] >= 2
+        # 等补全把股票列表与单元登记完,再手动把快照任务完成太慢;只验证控制接口与股票页可用
+        ds = client.get("/backfill/datasets").json()
+        assert [d["dataset"] for d in ds] == ["stock_list", "trade_calendar", "adj_factors", "daily", "daily_status"]
+        r = client.post("/backfill/pause")
+        assert r.status_code == 200 and r.json()["state"] in ("running", "paused")
+        assert client.post("/backfill/resume").status_code == 200
+        assert client.post("/backfill/retry").status_code == 200
+        assert client.get("/backfill/stocks").status_code == 200
+        assert client.get("/backfill/failures").status_code == 200
+        assert client.get("/backfill/sources").status_code == 200
+    assert src.closed

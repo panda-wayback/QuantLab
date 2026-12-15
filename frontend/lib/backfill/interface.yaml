@@ -1,0 +1,58 @@
+name: quantlab.frontend.backfill
+function: 补全状态的唯一入口:定时刷新整体与各数据集进度、股票列表、失败项与数据源状态,提供暂停、继续、重试,并向界面发出状态变化通知。
+modules: []
+input:
+  - name: BackfillStore(api, badgeInterval=10秒, pageInterval=3秒)
+    type: "api: KlineApi;badgeInterval、pageInterval: Duration"
+    desc: 创建补全状态仓库;此时不访问网络。badgeInterval 是只查整体状态(工具栏徽标用)的间隔,pageInterval 是补全页打开时刷新全部内容的间隔。
+  - name: BackfillStore.start()
+    type: 无参数
+    desc: 开始定时查询整体状态(工具栏徽标);立即查一次。重复调用无副作用。
+  - name: BackfillStore.stop()
+    type: 无参数
+    desc: 停止所有定时查询(应用退出时)。
+  - name: BackfillStore.openPage() / BackfillStore.closePage()
+    type: 无参数
+    desc: 补全页打开或关闭;打开期间按 pageInterval 刷新整体状态、各数据集进度、当前标签页的内容与数据源状态,打开时立即刷新一次;关闭后回到只查整体状态。
+  - name: BackfillStore.setTab(tab)
+    type: "tab: stocks|failures"
+    desc: 切换标签页并立即加载该标签页内容。
+  - name: BackfillStore.setStockFilter(keyword, status, board)
+    type: "keyword: String;status: done|running|queued|failed|null;board: 主板|创业板|科创板|北交所|null"
+    desc: 设置股票列表的过滤条件,回到第一页并重新加载;keyword 变化后停顿 250 毫秒再请求。
+  - name: BackfillStore.setPage(page)
+    type: "page: int(从 0 开始)"
+    desc: 翻页,每页 50 条。
+  - name: BackfillStore.pause() / BackfillStore.resume()
+    type: 无参数
+    desc: 请求后端暂停或继续补全,成功后立即刷新整体状态。
+  - name: BackfillStore.retryAll() / BackfillStore.retryOne(dataset, key)
+    type: "dataset: String;key: String"
+    desc: 请求后端把全部(或单个)失败与已放弃的单元重新排入补全,成功后立即刷新。
+  - name: BackfillStore.stockDetail(symbol)
+    type: "symbol: String"
+    desc: 查询一只股票各数据集的补全情况(悬停提示用);同一只股票短时间内复用上一次的结果。
+output:
+  - name: BackfillStore.state
+    type: "BackfillState(status: BackfillStatus|null;datasets: List<DatasetProgress>;stocks: StockPage|null;failures: FailurePage|null;sources: Map<String, SourceStatus>;tab: stocks|failures;loading: bool;error: String|null;disconnected: bool)"
+    desc: 当前所有可显示的内容;status 为 null 表示还没取到过;error 为最近一次查询失败的原因,已有数据保留;disconnected 为 true 表示连不上后端;界面通过监听获得变化通知。
+  - name: BackfillStore.stockDetail
+    type: "StockDetail"
+    desc: 该股票各数据集的单元状态。
+contract:
+  - 只经 api 取数据与发控制命令,不直接发 HTTP 请求;不依赖 store(K 线数据仓库),两者互不引用。
+  - 轮询不重叠:上一次查询未返回时不发起下一次;关闭补全页后在途的页面刷新结果被丢弃。
+  - 查询失败不清空已有内容:保留上一次的数据,设置 error 或 disconnected;连接恢复后下一次轮询自动清除。
+  - 后端返回 404(补全未启用)时视为「补全未启用」状态,停止轮询并给出说明,不当作连接失败。
+  - 过滤条件变化或翻页时,较早请求的结果在较新请求返回之后到达则被忽略。
+  - 控制命令(暂停、继续、重试)失败时不改变已有状态,设置 error,不自动重试。
+  - 只在补全页打开时才查询股票列表、失败项、各数据集与数据源;应用启动后徽标只用整体状态,请求量很小。
+depends:
+  - frontend/lib/api
+  - ext:flutter
+tests:
+  - 用假 api:start 后立即查整体状态并按 badgeInterval 重复;openPage 后按 pageInterval 刷新全部内容,closePage 后回到只查整体状态;stop 后不再请求。
+  - 轮询不重叠;关闭页面后在途结果被丢弃;查询失败保留旧内容并设置 error,连不上设置 disconnected,恢复后自动清除;404 视为补全未启用并停止轮询。
+  - setStockFilter / setPage 传给 api 的参数正确(keyword、status、board、limit 50、offset),keyword 停顿 250 毫秒才请求,旧结果晚到被忽略。
+  - pause、resume、retryAll、retryOne 调用对应接口并在成功后立即刷新整体状态;失败不改变已有状态并设置 error。
+  - stockDetail 同一只股票短时间内复用结果。

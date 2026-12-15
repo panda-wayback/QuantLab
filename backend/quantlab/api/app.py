@@ -18,6 +18,7 @@ from quantlab.adapter import (
     TaskCancelledError,
     TaskInfo,
 )
+from quantlab.backfill import BackfillService, StockNotFoundError as BackfillStockNotFound
 from quantlab.models import MINUTE_FREQS, InvalidFreqError, InvalidSymbolError, StockInfo
 
 _ADJUSTS = ("none", "qfq", "hfq")
@@ -75,7 +76,59 @@ def _check_adjust(adjust: str) -> None:
         raise HTTPException(400, f"adjust 必须是 {list(_ADJUSTS)} 之一: {adjust!r}")
 
 
-def create_app(adapter: Adapter) -> FastAPI:
+def _dt_json(v) -> str | None:
+    return v.strftime("%Y-%m-%d %H:%M:%S") if v is not None else None
+
+
+def _unit_json(u) -> dict:
+    return {
+        "dataset": u.dataset,
+        "state": u.state,
+        "attempts": u.attempts,
+        "error": u.error,
+        "next_try_at": _dt_json(u.next_try_at),
+    }
+
+
+def _failure_json(u) -> dict:
+    return {
+        "dataset": u.dataset,
+        "key": u.key,
+        "state": u.state,
+        "attempts": u.attempts,
+        "error": u.error,
+        "next_try_at": _dt_json(u.next_try_at),
+        "updated_at": _dt_json(u.updated_at),
+    }
+
+
+def _stock_row_json(r) -> dict:
+    return {
+        "symbol": r.symbol,
+        "name": r.name,
+        "exchange": r.exchange,
+        "board": r.board,
+        "list_status": r.list_status,
+        "status": r.status,
+        "done": r.done,
+        "total": r.total,
+        "daily_progress": r.daily_progress,
+    }
+
+
+def _dataset_json(d) -> dict:
+    return {
+        "dataset": d.dataset,
+        "label": d.label,
+        "total": d.total,
+        "done": d.done,
+        "running": d.running,
+        "pending": d.pending,
+        "failed": d.failed,
+    }
+
+
+def create_app(adapter: Adapter, backfill: BackfillService | None = None) -> FastAPI:
     app = FastAPI(title="QuantLab", description="A 股 K 线数据查询接口")
 
     def error_handler(status: int):
@@ -84,10 +137,16 @@ def create_app(adapter: Adapter) -> FastAPI:
 
         return handler
 
+    def backfill_or_404():
+        if backfill is None:
+            raise HTTPException(404, "后台补全未启用")
+        return backfill
+
     app.add_exception_handler(InvalidSymbolError, error_handler(400))
     app.add_exception_handler(InvalidFreqError, error_handler(400))
     app.add_exception_handler(RangeTooLargeError, error_handler(400))
     app.add_exception_handler(StockNotFoundError, error_handler(404))
+    app.add_exception_handler(BackfillStockNotFound, error_handler(404))
     app.add_exception_handler(SourceError, error_handler(502))
     app.add_exception_handler(TaskCancelledError, error_handler(503))
 
@@ -163,5 +222,85 @@ def create_app(adapter: Adapter) -> FastAPI:
         if t is None:
             raise HTTPException(404, f"下载任务不存在: {task_id}")
         return _task_json(t)
+
+    # ---- 后台补全 ----
+
+    @app.get("/backfill/status")
+    def backfill_status():
+        s = backfill_or_404().status()
+        return {
+            "state": s.state,
+            "total": s.total,
+            "done": s.done,
+            "running": s.running,
+            "pending": s.pending,
+            "failed": s.failed,
+            "eta_seconds": s.eta_seconds,
+            "retry_at": _dt_json(s.retry_at),
+        }
+
+    @app.get("/backfill/datasets")
+    def backfill_datasets():
+        return [_dataset_json(d) for d in backfill_or_404().datasets()]
+
+    @app.get("/backfill/stocks")
+    def backfill_stocks(
+        keyword: str | None = None,
+        status: Literal["done", "running", "queued", "failed"] | None = None,
+        board: Literal["主板", "创业板", "科创板", "北交所"] | None = None,
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+    ):
+        items, total = backfill_or_404().stocks(keyword, status, board, limit, offset)
+        return {"total": total, "items": [_stock_row_json(r) for r in items]}
+
+    @app.get("/backfill/stocks/{symbol}")
+    def backfill_stock(symbol: str):
+        d = backfill_or_404().stock_detail(symbol)
+        return {
+            "symbol": d.symbol,
+            "name": d.name,
+            "status": d.status,
+            "daily_progress": d.daily_progress,
+            "units": [_unit_json(u) for u in d.units],
+        }
+
+    @app.get("/backfill/failures")
+    def backfill_failures(
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+    ):
+        items, total = backfill_or_404().failures(limit, offset)
+        return {"total": total, "items": [_failure_json(u) for u in items]}
+
+    @app.get("/backfill/sources")
+    def backfill_sources():
+        return backfill_or_404().sources()
+
+    @app.post("/backfill/pause")
+    def backfill_pause():
+        s = backfill_or_404().pause()
+        return {
+            "state": s.state, "total": s.total, "done": s.done, "running": s.running,
+            "pending": s.pending, "failed": s.failed, "eta_seconds": s.eta_seconds,
+            "retry_at": _dt_json(s.retry_at),
+        }
+
+    @app.post("/backfill/resume")
+    def backfill_resume():
+        s = backfill_or_404().resume()
+        return {
+            "state": s.state, "total": s.total, "done": s.done, "running": s.running,
+            "pending": s.pending, "failed": s.failed, "eta_seconds": s.eta_seconds,
+            "retry_at": _dt_json(s.retry_at),
+        }
+
+    @app.post("/backfill/retry")
+    def backfill_retry(
+        dataset: str | None = None,
+        key: str | None = None,
+    ):
+        n = backfill_or_404().retry(dataset, key)
+        return {"retried": n}
 
     return app

@@ -10,16 +10,30 @@ from fastapi import FastAPI
 
 from quantlab.adapter import Adapter
 from quantlab.api import create_app
+from quantlab.backfill import BackfillService
 from quantlab.config import ConfigError, Settings, load_settings
-from quantlab.db import Database, DbError
+from quantlab.datasource import DataSources
+from quantlab.db import Database, DbError, UNKNOWN_SOURCE
+from quantlab.sync import SyncService
 
 
 def build_app(settings: Settings, sources=None) -> FastAPI:
     db = Database(settings.db_path)
+    if isinstance(sources, DataSources):
+        datasources = sources
+    elif sources is None:
+        datasources = DataSources(settings, state=db)
+    else:
+        plugins = list(sources) if isinstance(sources, (list, tuple)) else [sources]
+        datasources = DataSources(settings, plugins=plugins, state=db)
+    sources = datasources
     try:
-        adapter = Adapter(db, settings, sources=sources)
-        app = create_app(adapter)
+        sync = SyncService(db, sources, settings, unknown_source=UNKNOWN_SOURCE)
+        adapter = Adapter(db, settings, sources=sources, sync=sync)
+        backfill = BackfillService(db, sync, settings)
+        app = create_app(adapter, backfill=backfill)
     except Exception:
+        sources.close()
         db.close()
         raise
 
@@ -29,9 +43,13 @@ def build_app(settings: Settings, sources=None) -> FastAPI:
     async def lifespan(a):
         try:
             async with inner(a):
+                backfill.start()
                 yield
         finally:
+            backfill.stop()
             adapter.close()
+            sync.close()
+            sources.close()
             db.close()
 
     app.router.lifespan_context = lifespan

@@ -12,12 +12,14 @@ from quantlab.models import (
     validate_adj_factors,
     validate_daily_bars,
     validate_minute_bars,
+    validate_trade_calendar,
 )
 
 # 新浪分钟 K 只给最近 1970 根;按每天 4/8/16/48 根估算能覆盖的自然日数(取保守值)
 _MINUTE_RECENT_DAYS = {5: 50, 15: 160, 30: 330, 60: 650}
 
 
+_CALENDAR_FUNCS = ("calendar_trade_date_hist_sina", "tool_trade_date_hist_sina")
 _DAILY_FUNCS = ("stock_zh_a_hist_sina", "stock_zh_a_daily")
 _MINUTE_FUNCS = ("stock_zh_a_hist_min_sina", "stock_zh_a_minute")
 
@@ -38,7 +40,8 @@ class AkshareSource:
 
     name = "akshare"
     capabilities = [
-        Capability("daily_bars", max_bars=250),
+        Capability("trade_calendar"),
+        Capability("daily_bars", max_bars=250, bulk_bars=10000),
         Capability("adj_factors"),
         *[
             Capability(
@@ -81,6 +84,8 @@ class AkshareSource:
         return None
 
     def fetch(self, dataset: str, **params):
+        if dataset == "trade_calendar":
+            return self.fetch_trade_calendar()
         if dataset == "daily_bars":
             return self.fetch_daily_bars(params["symbol"], params["start"], params["end"])
         if dataset == "adj_factors":
@@ -92,6 +97,15 @@ class AkshareSource:
         raise ValueError(f"AKShare 插件不支持数据集: {dataset!r}")
 
     # ------------------------------------------------------------ 数据方法
+    def fetch_trade_calendar(self) -> pd.DataFrame:
+        df = self._call(_CALENDAR_FUNCS)
+        days = pd.to_datetime(df["trade_date"]).dt.normalize()
+        trading = set(days)
+        full = pd.date_range(days.min(), days.max(), freq="D") if len(days) else []
+        return validate_trade_calendar(
+            pd.DataFrame({"trade_date": full, "is_trading": [d in trading for d in full]})
+        )
+
     def fetch_daily_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         symbol = normalize_symbol(symbol)
         df = self._call(

@@ -6,20 +6,20 @@ input:
     type: "config_file: str|Path|None;env: Mapping[str, str]|None"
     desc: config_file 为 YAML 配置文件;为空时读取环境变量 QUANTLAB_CONFIG 指向的文件,都没有则只用默认值。env 默认取进程环境变量。
   - name: 环境变量
-    type: "QUANTLAB_CONFIG, QUANTLAB_DB_PATH, QUANTLAB_HISTORY_START(YYYY-MM-DD), QUANTLAB_MINUTE_HISTORY_START(YYYY-MM-DD), QUANTLAB_CLOSE_HOUR, QUANTLAB_REQUEST_INTERVAL, QUANTLAB_RETRIES, QUANTLAB_RETRY_WAIT, QUANTLAB_MAX_FETCH_REQUESTS"
+    type: "QUANTLAB_CONFIG, QUANTLAB_DB_PATH, QUANTLAB_HISTORY_START(YYYY-MM-DD), QUANTLAB_MINUTE_HISTORY_START(YYYY-MM-DD), QUANTLAB_CLOSE_HOUR, QUANTLAB_REQUEST_INTERVAL, QUANTLAB_RETRIES, QUANTLAB_RETRY_WAIT, QUANTLAB_MAX_FETCH_REQUESTS, QUANTLAB_BACKFILL(1/0)"
     desc: 覆盖配置文件和默认值中的同名配置项。
 output:
   - name: load_settings
     type: Settings
     desc: 校验通过的配置对象。
   - name: Settings
-    type: "db_path: Path;history_start: date;minute_history_start: date;close_hour: int;request_interval: float|None(秒);retries: int|None;retry_wait: float|None(秒);max_fetch_requests: int;sources: dict[str, str];priority: dict[str, list[str]]"
-    desc: 默认值依次为 data/quantlab.duckdb、2005-01-01、2020-01-01、18、None、None、None、16。request_interval 是访问数据源时相邻两次请求的最小间隔,retries 是失败重试次数,retry_wait 是重试前的等待基数(第 1 次重试前等 1 倍,第 2 次等 2 倍),三者为 None 表示使用各数据源自己声明的默认值,显式配置则对所有源生效;max_fetch_requests 是一次查询最多向数据源发出的请求数。sources 是启用的数据源(名字 → 插件模块路径),默认 baostock、akshare 与 tencent;priority 是每个数据集的选源顺序(数据集名 → 源名字列表),默认 stock_list 用 [baostock]、daily_bars 用 [baostock, akshare, tencent]、adj_factors 用 [baostock, akshare]、minute_bars 用 [baostock]。
+    type: "db_path: Path;history_start: date;minute_history_start: date;close_hour: int;request_interval: float|None(秒);retries: int|None;retry_wait: float|None(秒);max_fetch_requests: int;sources: dict[str, str];priority: dict[str, list[str]];backfill_enabled: bool;backfill_extra_interval: float(秒);backfill_batch: int;backfill_max_attempts: int;backfill_retry_hours: list[float]"
+    desc: 默认值依次为 data/quantlab.duckdb、2005-01-01、2020-01-01、18、None、None、None、16。request_interval 是访问数据源时相邻两次请求的最小间隔,retries 是失败重试次数,retry_wait 是重试前的等待基数(第 1 次重试前等 1 倍,第 2 次等 2 倍),三者为 None 表示使用各数据源自己声明的默认值,显式配置则对所有源生效;max_fetch_requests 是一次查询最多向数据源发出的请求数。sources 是启用的数据源(名字 → 插件模块路径),默认 baostock、akshare 与 tencent;priority 是每个数据集的选源顺序(数据集名 → 源名字列表),默认 stock_list 用 [baostock]、daily_bars 用 [baostock, akshare, tencent]、adj_factors 用 [baostock, akshare]、minute_bars 用 [baostock]、trade_calendar 用 [baostock, akshare]、daily_status 用 [baostock]。补全相关配置的默认值:backfill_enabled 为 True(启动服务时是否启动后台补全);backfill_extra_interval 为 1.0(补全请求在数据源自身间隔之外再多等的秒数);backfill_batch 为 20(补全队列里至多同时排队的单元数);backfill_max_attempts 为 3(单个单元失败后最多尝试的次数);backfill_retry_hours 为 [1, 6, 24](第 1、2 次失败后等多久再试,单位小时,更多次沿用最后一个)。
 contract:
   - 优先级从低到高为:默认值、YAML 文件、环境变量。
   - 显式指定的配置文件不存在、格式不是映射、或值类型不合法时报错。
-  - close_hour 在 0 到 23 之间;request_interval 不小于 0;retries 不小于 0;retry_wait 不小于 0;max_fetch_requests 不小于 1(request_interval、retries、retry_wait 未配置时为 None)。
-  - sources 的值是模块路径字符串;priority 的键必须是 stock_list、daily_bars、minute_bars、adj_factors 之一,值里的名字必须都在 sources 中,否则报错。YAML 里 priority 只写部分数据集时,其余数据集保留默认顺序;sources 写了则整体替换默认值。
+  - close_hour 在 0 到 23 之间;request_interval 不小于 0;retries 不小于 0;retry_wait 不小于 0;max_fetch_requests 不小于 1(request_interval、retries、retry_wait 未配置时为 None);backfill_extra_interval 不小于 0;backfill_batch 不小于 1;backfill_max_attempts 不小于 1;backfill_retry_hours 非空且各项大于 0。
+  - sources 的值是模块路径字符串;priority 的键必须是 stock_list、daily_bars、minute_bars、adj_factors、trade_calendar、daily_status 之一,值里的名字必须都在 sources 中,否则报错。YAML 里 priority 只写部分数据集时,其余数据集保留默认顺序;sources 写了则整体替换默认值。
   - 路径配置原样返回,相对路径相对于进程当前目录,不创建目录或文件。
 depends:
   - ext:pydantic
@@ -31,5 +31,5 @@ tests:
   - 不传任何配置时得到默认值(含默认的 sources 与 priority)。
   - YAML 里只改 priority 的某个数据集,其余保留默认;priority 写了不在 sources 里的名字或未知数据集名抛 ConfigError;YAML 里的 sources 整体替换默认值。
   - YAML 覆盖默认值;YAML 只写部分配置项时,其余保留默认值。
-  - 环境变量覆盖 YAML。
+  - 环境变量覆盖 YAML;QUANTLAB_BACKFILL=0 关闭补全;backfill_* 配置的默认值与越界(如 backfill_batch 为 0)校验。
   - 配置文件不存在、close_hour 越界、retries 为非数字、request_interval 为负数,都抛 ConfigError。

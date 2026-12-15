@@ -6,7 +6,7 @@
 
 ## 现状
 
-- 后端(`backend/`):[架构图](../backend/architecture.md)列的 6 个 Module(`models`、`config`、`db`、`datasource`、`adapter`、`api`)均已实现并通过测试;`python -m quantlab` 可独立运行,默认主源 BaoStock,备用 AKShare(日 K)、腾讯(经 AKShare)。
+- 后端(`backend/`):[架构图](../backend/architecture.md)列的 7 个 Module(`models`、`config`、`db`、`datasource`、`adapter`、`sync`、`backfill`、`api`)均已实现并通过测试;`python -m quantlab` 可独立运行,默认主源 BaoStock,备用 AKShare(日 K)、腾讯(经 AKShare)。
 - 前端(`frontend/`):[功能页](client/kline-chart/README.md)描述的交互均已实现(`frontend/lib`,约 3700 行),可在 macOS 上连接后端实际运行。
 - 整个项目还没有 git 提交记录(`backend/`、`frontend/`、`docs/` 均为未跟踪文件)。
 
@@ -31,8 +31,31 @@
 
 - [读写分离](server/kline/read-sync/README.md)、[前端架构](../frontend/architecture.md)、[后端架构图](../backend/architecture.md):读只读本地(`fetch=none|background|wait`),缺失区间由新增的 `sync` 在后台下载,响应带 `missing` 与 `tasks`;前端拆为 ui / chart / store / api,`store` 负责预加载与下载进度。后端 275 通过、11 跳过;前端 76 通过。
 - 偏离线框:预加载缺口的占位是图左右边缘的斜纹带,不是图内的缺口。
-- 「周期按需派生」(15/30/60 分钟由 5 分钟合成)用户决定以后再做。
+- 「周期按需派生」**已定(2026-12-16)**:15/30/60 分钟由 5 分钟合成,不再单独请求,见[kline-chart 功能页](client/kline-chart/README.md#周期合成已确认2026-12-16)。功能页已确认,**代码改动待做**。
 - **待用户在真实使用中确认**拖动和切周期是否不再停顿;确认后删除 `[timing]`。
+
+## 进行中:后台数据补全(2026-12-14)
+
+- 项目目标:拿全 A 股数据 → 选股、回测。现要做后台慢慢补全全市场数据。
+- 已写[需求分析页](server/backfill/README.md),**待用户回答其中的待决定问题并确认**,之前不画架构图、不写代码。
+- 已完成[数据源实测](server/backfill/data-sources.md):BaoStock 封禁已解除,A 级数据都可取;**缺口**:指数成分历史、行业分类历史、2020 年前分钟 K。东财接口易被限流。下一步:前端线框 → 文档定稿 → 架构图。
+- 已确认缺口处理:每天存指数成分快照、回测默认全市场筛选;行业分类先用巨潮补历史;2020 年前分钟 K 不处理。
+- [前端线框](client/backfill-progress/README.md)用户已确认(2026-12-14)。
+- 用户要求:补全时间方向「先最近、再更早」(已写入补全功能页 2.2),其余无异议。
+- 补全功能页用户已确认(2026-12-14);read-sync、local-first、datasource 三页的「不做」条目已同步修订。
+- 三层架构图用户已确认(2026-12-14)。
+- **后端 `interface.yaml` 已写完待用户过目**:新增 `backend/quantlab/backfill`;修改 `models`(交易日历、每日状态、board_of)、`config`(补全配置)、`datasource` 与 BaoStock/AKShare 插件(新数据集、bulk 大段、low_priority、SourceError.retry_after)、`db`(新数据集、补全单元与进度统计、开关)、`sync`(两级优先级、让路、快照任务、暂停)、`adapter`(可共用 sync)、`api`(`/backfill/*`)、`backend`(组装与启动)。一致性测试通过(29 个)。
+- **批次 1 实现完成(2026-12-14 晚)**:按用户确认「先做后端到 backfill」实现并测试通过——`models`(交易日历、每日状态)、`config`(补全配置)、`datasource` 框架(新数据集、bulk 大段、low_priority、retry_after)+ BaoStock/AKShare 插件(交易日历、每日状态)、`db`(交易日历、每日状态、补全单元、股票进度、开关)、`sync`(两级优先级、让路、快照任务、暂停、source_status)、`adapter`(注入共用 sync、只列用户任务)、新 `backfill` 模块(规划、失败重试、暂停、进度统计)。后端全量 359 通过、11 跳过。
+- **批次 2 `api` + `backend` 组装完成(2026-12-14 晚)**:`api` 新增 `/backfill/*`(status、datasets、stocks、stocks/{symbol}、failures、sources、POST pause/resume/retry;backfill 为 None 时全 404);`server.build_app` 组装共享 `datasource`+`sync`,随服务启动补全、关闭时先停补全;`BackfillService.pause/resume` 补返回值。后端全量 365 通过、11 跳过。
+- **前端补全实现完成(2026-12-14 深夜)**:`api` 增补全接口与数据模型(BackfillStatus、DatasetProgress、StockPage/StockProgress、StockDetail/UnitInfo、FailurePage、SourceStatus);新 `backfill/BackfillStore`(badge 10 秒轮询、补全页 3 秒轮询、轮询不重叠、失败保留旧数据、404 视为未启用、过滤防抖 250ms、翻页、暂停/继续/重试、stockDetail 短时复用);`ui` 新增补全页(整体进度条、各数据集、股票列表/失败项标签页、数据源状态栏、空状态与出错提示)与工具栏「数据」徽标入口(百分比/✓/⚠/⏸/✕),返回保持股票与窗口。前端全量 111 通过(新增 api 9 + backfill 14 + ui 12)、analyze 无警告、macOS 构建成功。
+- **真实数据源短时试跑(2026-12-14 晚)**:登录成功,但 BaoStock `query_stock_basic`(股票列表)卡在 socket 等响应 90 秒+ 无返回,已停。判定为数据源连接/服务端问题,非代码缺陷(冷却、重试机制工作正常)。待 BaoStock 恢复后再验;组装进服务后可在正常运行中观察。
+- 前端 `interface.yaml` 已写完待用户过目:新增 `frontend/lib/backfill`;修改 `api`(补全接口)、`ui`(补全页、工具栏徽标)、`frontend` 顶层。**前端实现已按 interface 完成**(见上条)。
+- 更正耗时:按现有 BaoStock 每天 2000 次预算,全市场日 K+状态+因子约 8.4 天(2026-12-15 按分段修正后重估);预算是否提高待用户决定。
+- **分段改为按实际选中的源(2026-12-15 用户确认)**:原先取各候选源的最小值,被备用源的小段声明拖累,补全日 K 每只股票要发 29 次请求(全市场约 80 天)。现改为先定用哪个源、再按该源自己的单次最大区间切分;某源取数失败则排除它、按下一个源的能力重切。同时给 tencent 补上 `bulk_bars=10000`(实测一次可返回全历史)。修后补全一只股票全历史日 K 只发 1 次请求,全市场约 8.4 天。
+- (旧)[补全功能页](server/backfill/README.md)已定稿(数据单元、补全规划、两级优先级、持久化、失败重试、耗时量级),**待用户确认**;确认后改 read-sync、画架构图。
+- 新增规则 `需求澄清.mdc`(需求不清先理顺、确认再做)。
+- 该需求会推翻 read-sync 里「不做批量预下载、不做定时同步」一条,确认后同步修改。
+- 分阶段:P1 股票清单+交易日历+全市场日 K → P2 增量更新+完整性检查 → P3 基本面 → P4 分钟 K。
 
 ## 下一步候选(未决定,需要时再挑)
 
@@ -47,3 +70,8 @@
 - 2026-12-13:修复前端搜索框 bug 并补充测试,65 个前端测试全部通过。
 - 2026-12-14:实测查明拖动卡顿不在后端/网络;改为提前预加载(两个窗口)+自适应冷却;右侧「最近查看」点击切换不再改变顺序。
 - 2026-12-14:读写分离架构实现完毕:后端新增 `sync`,`fetch` 三种模式与任务接口;前端拆为 ui/chart/store/api 并登记各自 `interface.yaml`,补下载进度的界面测试。
+- 2026-12-14(晚):批次 1(后端到 `backfill`)实现完成;批次 2(`api` `/backfill/*` + `backend` 组装)完成,后端全量 365 通过;真实数据源短时试跑被 BaoStock 卡住(见「进行中」),已停。
+- 2026-12-14(深夜):前端补全实现完成(api 补全接口、backfill store、ui 补全页与工具栏徽标),前端全量 111 通过、analyze 无警告、macOS 构建成功。
+- 2026-12-15:补上补全页「悬停股票行显示各数据集情况」(线框要求,第一版遗漏),前端 112 通过;新增项目规则 `效率.mdc`(省 token、少返工的读写与调试习惯),本次返工教训:测试桩的路径/字段必须照真实接口写(本次因 `/stocks/600000` 与 `/stocks/600000.SH` 不一致连续失败 4 次)、超长单次输出会被截断需分块写。
+- 2026-12-15:分段改为按实际选中的源(`datasource` 新增 `plan`/`span_days_for`,`sync` 按源分段并在换源后重切),补全日 K 从每只 29 次请求降到 1 次;tencent 补 `bulk_bars=10000`;后端全量 371 通过、11 跳过。另确认取数**始终串行**(实测同一数据源同时在途请求数恒为 1,所有请求来自同一个 `quantlab-sync` 线程),满足 BaoStock「不支持并发」的限制。
+- 2026-12-16:决定「周期按需派生」——15/30/60 分钟由 5 分钟合成,不再单独取数(5 分钟是唯一要请求的分钟周期;日 K 照旧)。kline-chart、read-sync、backfill 功能页已同步,待用户确认后改架构图、`interface.yaml` 与代码。

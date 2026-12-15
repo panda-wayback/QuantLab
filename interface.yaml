@@ -1,8 +1,8 @@
 name: quantlab
-function: QuantLab:A 股 K 线数据的本地存储与查询系统,后端与前端分目录存放。
+function: QuantLab:A 股数据的本地存储、查询与后台补全系统,后端与前端分目录存放。
 modules:
   - path: backend
-    function: 后端:A 股 K 线数据的本地存储与 HTTP 查询服务。
+    function: 后端:A 股数据的本地存储、HTTP 查询服务与后台数据补全。
   - path: frontend
     function: Flutter 前端:搜索股票查看 K 线图与成交量,可切换周期和复权方式,可拖动、缩放与按年份跳转,深色专业界面。
 input: []

@@ -709,3 +709,37 @@ def test_task_lookup_and_cancel(env):
     assert ad.get_task(tid).id == tid and [t.id for t in ad.list_tasks()] == [tid]
     assert ad.cancel_task(tid).state in ("queued", "running", "cancelled")
     assert ad.get_task(999) is None and ad.cancel_task(999) is None
+
+
+# ---- 与补全共用下载服务 ----
+
+
+def test_shared_sync_is_not_closed_and_user_tasks_listed_only():
+    from quantlab.datasource import DataSources
+    from quantlab.db import UNKNOWN_SOURCE
+    from quantlab.sync import SyncService
+
+    db = Database(":memory:")
+    src = FakeSource(stocks=list(STOCKS), daily={SYM: daily_df()})
+    settings = Settings(retries=0, request_interval=0, max_fetch_requests=1000, backfill_extra_interval=0)
+    sources = DataSources(settings, plugins=[src], now=lambda: CLOCK0, state=db)
+    sync = SyncService(db, sources, settings, unknown_source=UNKNOWN_SOURCE)
+    ad = Adapter(db, settings, sources=sources, now=lambda: CLOCK0, sync=sync)
+    try:
+        sync.set_backfill_paused(True)
+        bf = sync.submit(SYM, "daily", date(2024, 1, 1), date(2024, 1, 31), priority="backfill")
+        assert ad.list_tasks() == []  # 补全任务不在其中
+        assert ad.get_task(bf.id) is None and ad.cancel_task(bf.id) is None
+        assert sync.get(bf.id).state == "queued"  # 没被取消
+        r = ad.read_daily_bars(SYM, date(2024, 2, 1), date(2024, 2, 29), fetch="background")
+        assert r.tasks[0].priority == "user"
+        assert [t.id for t in ad.list_tasks()] == [r.tasks[0].id]
+        sync.wait(r.tasks[0].id, timeout=5)
+        ad.close()
+        assert src.closed is False  # 不关闭共用的数据源
+        sync.set_backfill_paused(False)
+        assert sync.wait(bf.id, timeout=5).state == "done"  # sync 仍可用
+    finally:
+        sync.close()
+        sources.close()
+        db.close()

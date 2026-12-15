@@ -13,10 +13,13 @@ from quantlab.models import (
     split_symbol,
     validate_adj_factors,
     validate_daily_bars,
+    validate_daily_status,
     validate_minute_bars,
+    validate_trade_calendar,
 )
 
 _DAILY_FIELDS = "date,code,open,high,low,close,volume,amount,turn,tradestatus"
+_STATUS_FIELDS = "date,code,tradestatus,isST,peTTM,pbMRQ,psTTM,pcfNcfTTM"
 _MINUTE_FIELDS = "date,time,code,open,high,low,close,volume,amount"
 _NO_ADJUST = "3"  # BaoStock: 3 = 不复权
 
@@ -51,7 +54,9 @@ class BaostockClient:
     name = "baostock"
     capabilities = [
         Capability("stock_list"),
-        Capability("daily_bars", since=date(1990, 12, 19), max_bars=250),
+        Capability("trade_calendar"),
+        Capability("daily_bars", since=date(1990, 12, 19), max_bars=250, bulk_bars=10000),
+        Capability("daily_status", since=date(1990, 12, 19), max_bars=250, bulk_bars=10000),
         Capability("minute_bars", freqs=(5, 15, 30, 60), since=date(2020, 1, 2), max_bars=250),
         Capability("adj_factors"),
     ]
@@ -155,8 +160,12 @@ class BaostockClient:
     def _fetch(self, dataset: str, **params):
         if dataset == "stock_list":
             return self.list_stocks()
+        if dataset == "trade_calendar":
+            return self.fetch_trade_calendar()
         if dataset == "daily_bars":
             return self.fetch_daily_bars(params["symbol"], params["start"], params["end"])
+        if dataset == "daily_status":
+            return self.fetch_daily_status(params["symbol"], params["start"], params["end"])
         if dataset == "minute_bars":
             return self.fetch_minute_bars(
                 params["symbol"], params["freq"], params["start"], params["end"]
@@ -214,6 +223,42 @@ class BaostockClient:
                 "turnover": df["turn"],
             }
         ))
+
+    def fetch_trade_calendar(self) -> pd.DataFrame:
+        df = self._query(
+            "query_trade_dates",
+            start_date="1990-12-19",
+            end_date=date.today().replace(month=12, day=31).isoformat(),
+        )
+        return validate_trade_calendar(
+            pd.DataFrame({"trade_date": df["calendar_date"], "is_trading": df["is_trading_day"]})
+        )
+
+    def fetch_daily_status(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        symbol = normalize_symbol(symbol)
+        df = self._query(
+            "query_history_k_data_plus",
+            code=_bs_code(symbol),
+            fields=_STATUS_FIELDS,
+            start_date=start.isoformat(),
+            end_date=end.isoformat(),
+            frequency="d",
+            adjustflag=_NO_ADJUST,
+        )
+        return validate_daily_status(
+            pd.DataFrame(
+                {
+                    "symbol": symbol,
+                    "trade_date": df["date"],
+                    "is_st": df["isST"],
+                    "trade_status": df["tradestatus"],
+                    "pe_ttm": df["peTTM"],
+                    "pb_mrq": df["pbMRQ"],
+                    "ps_ttm": df["psTTM"],
+                    "pcf_ttm": df["pcfNcfTTM"],
+                }
+            )
+        )
 
     def fetch_minute_bars(self, symbol: str, freq: int, start: date, end: date) -> pd.DataFrame:
         symbol = normalize_symbol(symbol)

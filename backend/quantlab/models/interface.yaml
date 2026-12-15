@@ -1,5 +1,5 @@
 name: quantlab.models
-function: 共享的 K 线与股票数据格式、校验规则和股票代码规范。
+function: 共享的 K 线、交易日历、每日状态与股票数据格式、校验规则和股票代码规范。
 modules: []
 input:
   - name: normalize_symbol(raw)
@@ -17,7 +17,16 @@ input:
   - name: validate_adj_factors(df)
     type: "pandas.DataFrame,必需列 symbol, ex_date, factor"
     desc: 待校验的复权因子。
-  - name: empty_daily_bars() / empty_minute_bars() / empty_adj_factors()
+  - name: validate_trade_calendar(df)
+    type: "pandas.DataFrame,必需列 trade_date, is_trading"
+    desc: 待校验的交易日历(每个自然日一行,标明是否交易日)。
+  - name: validate_daily_status(df)
+    type: "pandas.DataFrame,必需列 symbol, trade_date;可选列 is_st, trade_status, pe_ttm, pb_mrq, ps_ttm, pcf_ttm"
+    desc: 待校验的每日状态(是否 ST、是否正常交易与估值指标);与日 K 分开保存,不影响日 K 的格式。
+  - name: board_of(symbol)
+    type: "symbol: str(任意可识别写法)"
+    desc: 判断股票所属板块。
+  - name: empty_daily_bars() / empty_minute_bars() / empty_adj_factors() / empty_trade_calendar() / empty_daily_status()
     type: 无参数
     desc: 获取只有列定义、没有数据行的空数据表。
 output:
@@ -36,7 +45,16 @@ output:
   - name: validate_adj_factors
     type: "pandas.DataFrame,列依次为 symbol, ex_date, factor"
     desc: 规整后的复权因子;ex_date 为 datetime64[ns],factor 为 float64。
-  - name: empty_daily_bars / empty_minute_bars / empty_adj_factors
+  - name: validate_trade_calendar
+    type: "pandas.DataFrame,列依次为 trade_date, is_trading"
+    desc: 规整后的交易日历;trade_date 为 datetime64[ns](当天 0 点),is_trading 为 bool。
+  - name: validate_daily_status
+    type: "pandas.DataFrame,列依次为 symbol, trade_date, is_st, trade_status, pe_ttm, pb_mrq, ps_ttm, pcf_ttm"
+    desc: 规整后的每日状态;is_st、trade_status 为 pandas 可空布尔(is_st 为 True 表示当日是 ST 或 *ST;trade_status 为 True 表示正常交易,False 表示停牌),缺失为 <NA>;估值列为 float64,缺失为 NaN。
+  - name: board_of
+    type: "str,取值 主板 / 创业板 / 科创板 / 北交所"
+    desc: 板块名。
+  - name: empty_daily_bars / empty_minute_bars / empty_adj_factors / empty_trade_calendar / empty_daily_status
     type: pandas.DataFrame
     desc: 列定义与对应 validate_* 的输出一致的空表。
   - name: StockInfo
@@ -47,6 +65,9 @@ output:
     desc: 支持的分钟 K 周期。
 contract:
   - 交易所按代码前缀判定:以 92、4、8 开头为 BJ;以 6、9 开头为 SH;以 0、2、3 开头为 SZ。
+  - 板块按代码前缀判定:北交所代码为北交所;以 688、689 开头为科创板;以 300、301 开头为创业板;其余沪深代码为主板。
+  - validate_daily_status 按 (symbol, trade_date) 去重保留最后一条并升序;没有的可选列补缺失值;估值列的无法转换值变为 NaN。validate_trade_calendar 按 trade_date 去重保留最后一条并升序。
+  - 每日状态里的估值(pe_ttm、pb_mrq、ps_ttm、pcf_ttm)按数据源原样保存,不做复权调整。
   - 日 K、分钟 K 约定单位:价格为元,成交量为股,成交额为元,换手率为百分比(1.5 表示 1.5%);均为不复权价。
   - 分钟 K 的 bar_time 为该根 K 线的结束时间。
   - validate_* 按 (symbol, 时间列[, freq]) 去重,重复时保留最后一条,并按这些键升序排列。
@@ -72,3 +93,4 @@ tests:
   - validate_adj_factors 丢弃空因子行、去重、升序。
   - empty_* 的列与 validate_* 输出一致,且可再次通过 validate_*。
   - 传入的 DataFrame 在校验后保持不变。
+  - validate_trade_calendar 与 validate_daily_status:乱序、重复、字符串数值的输入,输出列、类型、去重、排序符合约定;缺必需列抛 MissingColumnError;缺可选列补缺失值;board_of 对沪深各前缀(含科创板、创业板、北交所)返回正确板块。

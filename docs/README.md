@@ -9,8 +9,11 @@
 
 - [读写分离](server/kline/read-sync/README.md)(后端已实现):读本地永不等网络,缺的部分后台下载、逐段可读。
 
+- [后台数据补全](server/backfill/README.md)(需求分析,待确认):后台慢慢补全全市场数据并保持最新,为选股与回测提供数据。
+
 - [本地数据库](server/database/README.md):所有数据只从本地 DuckDB 读取,按数据集登记,多数据集、多来源可扩展,缺数据由数据模块补进库。
 
 ## client
 
+- [数据补全进度](client/backfill-progress/README.md)(线框待确认):看后台补全的整体进度、各数据集进度、股票列表与失败项,可暂停、继续、重试。
 - [K 线图展示](client/kline-chart/README.md):在 Flutter 应用里输入股票代码,查看 K 线图与成交量,可切换周期和复权方式。

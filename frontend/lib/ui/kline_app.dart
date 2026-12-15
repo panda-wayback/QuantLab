@@ -5,11 +5,13 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/api.dart';
+import '../backfill/backfill_store.dart';
 import '../chart/chart_math.dart';
 import '../chart/kline_chart.dart';
 import '../models.dart';
 import '../store/bar_store.dart';
 import '../theme.dart';
+import 'backfill_page.dart';
 import 'search_box.dart';
 import 'storage.dart';
 import 'widgets.dart';
@@ -97,6 +99,9 @@ class _KlinePageState extends State<KlinePage> {
     pollInterval: widget.pollInterval,
     onStockLoaded: _onStockLoaded,
   );
+  late final BackfillStore _backfill = BackfillStore(
+    KlineApi(_baseUrl, _client),
+  );
 
   bool _sidebarOpen = true;
   bool _keepRecentOrder = false; // 从右侧栏点击切换时,不调整列表顺序
@@ -111,15 +116,40 @@ class _KlinePageState extends State<KlinePage> {
   void initState() {
     super.initState();
     _store.addListener(_onStore);
+    _backfill.addListener(_onBackfill);
+    _backfill.start();
     _store.load();
   }
 
   @override
   void dispose() {
     _store.removeListener(_onStore);
+    _backfill.removeListener(_onBackfill);
+    _backfill.stop();
     _store.dispose();
     if (widget.client == null) _client.close();
     super.dispose();
+  }
+
+  void _onBackfill() {
+    if (mounted) setState(() {});
+  }
+
+  /// 打开数据补全页;返回时保持原来的股票与窗口。
+  void _openBackfill() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => BackfillPage(
+          store: _backfill,
+          onBack: () => Navigator.of(context).pop(),
+          onOpenStock: (s) {
+            Navigator.of(context).pop();
+            _open(s.symbol);
+          },
+          onOpenSettings: _openSettings,
+        ),
+      ),
+    );
   }
 
   void _onStockLoaded(Stock s) {
@@ -251,6 +281,7 @@ class _KlinePageState extends State<KlinePage> {
             icon: const Icon(Icons.event_outlined, size: 18),
             label: const Text('跳转'),
           ),
+          _backfillButton(),
           IconButton(
             key: const Key('settingsButton'),
             tooltip: '设置',
@@ -261,6 +292,62 @@ class _KlinePageState extends State<KlinePage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// 工具栏「数据」入口,右侧带补全状态徽标。
+  Widget _backfillButton() {
+    final st = _backfill.state.status;
+    final String badge;
+    final bool active;
+    if (_backfill.state.disconnected) {
+      badge = '✕';
+      active = false;
+    } else if (st == null) {
+      badge = '';
+      active = false;
+    } else if (st.failed > 0) {
+      badge = '⚠';
+      active = true;
+    } else if (st.state == 'paused') {
+      badge = '⏸';
+      active = true;
+    } else if (st.state == 'done') {
+      badge = '✓';
+      active = true;
+    } else {
+      badge = st.total > 0 ? '${(st.done / st.total * 100).round()}%' : '';
+      active = st.total > 0;
+    }
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        key: const Key('backfillButton'),
+        onTap: _openBackfill,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: AppColors.panelRaised,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.inventory_2_outlined, size: 17),
+              const SizedBox(width: 6),
+              const Text('数据', style: TextStyle(fontSize: 13)),
+              if (active) ...[
+                const SizedBox(width: 6),
+                Text(
+                  badge,
+                  key: const Key('backfillBadge'),
+                  style: numberStyle(size: 12, weight: FontWeight.w600),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }

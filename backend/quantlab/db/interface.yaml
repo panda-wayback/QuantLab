@@ -1,5 +1,5 @@
 name: quantlab.db
-function: DuckDB 本地数据库的读写:按登记的数据集保存股票列表、日 K、分钟 K、复权因子及其来源与获取记录,并按除权、前复权、后复权查询 K 线。
+function: DuckDB 本地数据库的读写:按登记的数据集保存股票列表、交易日历、日 K、每日状态、分钟 K、复权因子及其来源与获取记录,按除权、前复权、后复权查询 K 线,并保存后台补全的单元状态与进度统计。
 modules: []
 input:
   - name: Database(db_path)
@@ -24,7 +24,7 @@ input:
     type: 无参数
     desc: 列出已登记的数据集。
   - name: Database.mark_snapshot(dataset, key="", source=None)
-    type: "dataset: 快照型数据集名(stock_list、adj_factors);key: str(按股票记录的数据集为股票代码,stock_list 填空串);source: str|None"
+    type: "dataset: 快照型数据集名(stock_list、trade_calendar、adj_factors);key: str(按股票记录的数据集为股票代码,stock_list 填空串);source: str|None"
     desc: 记录该快照型数据集刚刚获取过,并记下来源与时间。
   - name: Database.snapshot_info(dataset, key="")
     type: "同 mark_snapshot"
@@ -45,7 +45,7 @@ input:
     type: 无参数
     desc: 获取股票列表最近一次保存的时间。
   - name: Database.missing_ranges(symbol, dataset, start, end)
-    type: "symbol: str;dataset: 'daily'|'minute_5'|'minute_15'|'minute_30'|'minute_60';start: date;end: date"
+    type: "symbol: str;dataset: 'daily'|'daily_status'|'minute_5'|'minute_15'|'minute_30'|'minute_60';start: date;end: date"
     desc: 查询 [start, end] 闭区间内还没有获取过的日期范围。
   - name: Database.mark_covered(symbol, dataset, start, end, source=None)
     type: "symbol: str;dataset: 同 missing_ranges;start: date;end: date;source: str|None(提供这段数据的数据源名字)"
@@ -71,6 +71,54 @@ input:
   - name: Database.query_minute_bars(symbol, freq, start, end, adjust='none', limit=None, offset=0)
     type: "symbol: str;freq: int(5/15/30/60);start: date;end: date(按交易日,闭区间);adjust: 同 query_daily_bars;limit: int|None;offset: int"
     desc: 查询区间内的分钟 K,可分页。
+  - name: Database.save_trade_calendar(df, source=None)
+    type: "df: pandas.DataFrame,格式同 quantlab.models.validate_trade_calendar 的输入;source: str|None"
+    desc: 用 df 整体替换交易日历,并记录快照(获取时间与来源)。
+  - name: Database.query_trade_calendar(start=None, end=None)
+    type: "start: date|None;end: date|None(闭区间,None 表示不限)"
+    desc: 查询交易日历。
+  - name: Database.save_daily_status(df, source=None)
+    type: "df: pandas.DataFrame,格式同 quantlab.models.validate_daily_status 的输入;source: str|None"
+    desc: 保存每日状态(是否 ST、是否正常交易、估值),并记录来源与更新时间。
+  - name: Database.query_daily_status(symbol, start, end)
+    type: "symbol: str;start: date;end: date(闭区间)"
+    desc: 查询每日状态。
+  - name: Database.units_ensure(units)
+    type: "units: list[tuple[str, str]](数据集名, 对象;全市场一份的数据集对象为空串,按股票的为标准代码),列表顺序即补全顺序"
+    desc: 登记补全单元;已登记的忽略,新登记的状态为 pending,并按列表顺序排在已有单元之后。
+  - name: Database.units_next(datasets, now, limit)
+    type: "datasets: list[str](数据集的补全先后顺序);now: datetime(北京时间);limit: int"
+    desc: 取接下来该补全的单元。
+  - name: Database.unit_update(dataset, key, state, error=None, next_try_at=None, count_attempt=False)
+    type: "dataset: str;key: str;state: 'pending'|'running'|'done'|'failed'|'gave_up';error: str|None;next_try_at: datetime|None;count_attempt: bool"
+    desc: 更新单元状态;count_attempt 为 True 时已尝试次数加 1;state 为 done 时清除 error 与 next_try_at。
+  - name: Database.unit_get(dataset, key)
+    type: "dataset: str;key: str"
+    desc: 查询单个单元。
+  - name: Database.unit_counts(dataset=None)
+    type: "dataset: str|None(None 表示全部数据集)"
+    desc: 统计各数据集各状态的单元数。
+  - name: Database.units_list(states=None, dataset=None, limit=None, offset=0)
+    type: "states: list[str]|None;dataset: str|None;limit: int|None;offset: int"
+    desc: 按条件列出单元,最近更新的在前。
+  - name: Database.units_retry(dataset=None, key=None)
+    type: "dataset: str|None;key: str|None(都为 None 表示全部)"
+    desc: 把符合条件且状态为 failed 或 gave_up 的单元改回 pending,已尝试次数清零。
+  - name: Database.units_reset_running()
+    type: 无参数
+    desc: 把全部 running 的单元改回 pending(进程异常退出后恢复用)。
+  - name: Database.stock_progress(keyword=None, status=None, board=None, limit=50, offset=0)
+    type: "keyword: str|None(代码或名称包含);status: 'done'|'running'|'queued'|'failed'|None;board: 主板|创业板|科创板|北交所|None;limit: int;offset: int"
+    desc: 分页列出每只股票的补全进度(按股票代码升序)。
+  - name: Database.stock_units(symbol)
+    type: "symbol: str(任意可识别写法)"
+    desc: 查询一只股票各数据集的单元。
+  - name: Database.get_flag(name, default=None)
+    type: "name: str;default: str|None"
+    desc: 读取一个保存的开关或标记。
+  - name: Database.set_flag(name, value)
+    type: "name: str;value: str"
+    desc: 保存一个开关或标记,覆盖旧值。
 output:
   - name: Database.save_stocks
     type: "int"
@@ -98,7 +146,7 @@ output:
     desc: 当日请求数;没有记录为 0。
   - name: Database.datasets
     type: "list[quantlab.db.DatasetSpec]"
-    desc: "每项含 name、desc、key(\"symbol\" 按股票记录 / \"\" 全市场一份)、coverage(\"range\" 区间型 / \"snapshot\" 快照型)、time_field、single_source(整体只来自单一来源)、ttl_days(快照有效天数,None 为不过期)、fields(字段名到含义)。已登记:stock_list、daily、minute_5/15/30/60、adj_factors。"
+    desc: "每项含 name、desc、key(\"symbol\" 按股票记录 / \"\" 全市场一份)、coverage(\"range\" 区间型 / \"snapshot\" 快照型)、time_field、single_source(整体只来自单一来源)、ttl_days(快照有效天数,None 为不过期)、fields(字段名到含义)。已登记:stock_list、trade_calendar、daily、daily_status、minute_5/15/30/60、adj_factors。"
   - name: Database.mark_snapshot
     type: None
     desc: 无返回值。
@@ -129,13 +177,54 @@ output:
   - name: Database.query_minute_bars
     type: "pandas.DataFrame,格式同 quantlab.models.validate_minute_bars 的输出,按 bar_time 升序"
     desc: 分钟 K;区间内没有数据时为只有列定义的空表。
+  - name: Database.save_trade_calendar / save_daily_status
+    type: "int"
+    desc: 实际写入的行数(save_daily_status 同 save_daily_bars:来源不同的已有行不覆盖,不计入)。
+  - name: Database.query_trade_calendar
+    type: "pandas.DataFrame,格式同 quantlab.models.validate_trade_calendar 的输出,按 trade_date 升序"
+    desc: 交易日历;没有时为只有列定义的空表。
+  - name: Database.query_daily_status
+    type: "pandas.DataFrame,格式同 quantlab.models.validate_daily_status 的输出,按 trade_date 升序"
+    desc: 每日状态;没有时为只有列定义的空表。
+  - name: Database.units_ensure
+    type: int
+    desc: 本次新登记的单元数。
+  - name: Database.units_next
+    type: "list[tuple[str, str]]"
+    desc: "单元(数据集, 对象)列表,至多 limit 个:状态为 pending,或状态为 failed 且 next_try_at 不晚于 now;先按 datasets 里的先后,同一数据集内按登记顺序;不在 datasets 里的数据集不返回;gave_up、running、done 不返回。"
+  - name: Database.unit_get
+    type: "UnitInfo|None"
+    desc: "UnitInfo(dataset, key, state, attempts, error, next_try_at, updated_at);没有该单元时为 None。"
+  - name: Database.unit_counts
+    type: "dict[str, dict[str, int]]"
+    desc: "数据集名 → {pending, running, done, failed, gave_up 的单元数};没有登记过单元的数据集不出现,出现的数据集五个状态都有键。"
+  - name: Database.units_list
+    type: "tuple[list[UnitInfo], int]"
+    desc: "(当前页单元, 符合条件的总数)。"
+  - name: Database.units_retry / units_reset_running
+    type: int
+    desc: 被改回 pending 的单元数。
+  - name: Database.stock_progress
+    type: "tuple[list[StockProgress], int]"
+    desc: "(当前页, 符合条件的总数);StockProgress(symbol, name, exchange, board, list_status, total, done, running, failed, status):total、done、running、failed 为该股票按股票登记的单元数(failed 含 gave_up),status 为 failed(failed>0)、done(done=total 且 total>0)、running(上两者以外,且 done>0 或 running>0)、queued(其余);只含股票列表里的股票。"
+  - name: Database.stock_units
+    type: "list[UnitInfo]"
+    desc: 该股票的全部单元,按登记顺序;没有时为空列表。
+  - name: Database.get_flag
+    type: "str|None"
+    desc: 保存的值;没有且未给 default 时为 None。
+  - name: Database.set_flag
+    type: None
+    desc: 无返回值。
 contract:
   - 本 Module 是唯一访问数据库的 Module;不提供执行任意 SQL 的接口。
+  - 补全单元的状态按 (数据集, 对象) 保存,重启后保留:units_ensure 幂等;进度统计只读单元记录,不扫描行情数据;单元的状态由调用方(补全)决定,本 Module 不判断某个单元是否真的补完。状态 running 只表示补全正在处理它,重启后由 units_reset_running 恢复为 pending。
+  - 交易日历(快照型,整体替换)与每日状态(区间型,按 (symbol, trade_date) 去重,来源规则同日 K)是新增的数据集;每日状态保存的是源数据原样的估值,不复权;停牌日有行(trade_status 为 False),与日 K 不同。
   - 同一进程内多线程调用安全,调用串行执行;数据库文件同一时间只能被一个进程打开。
   - 保存是幂等的:股票按 symbol、日 K 按 (symbol, trade_date)、分钟 K 按 (symbol, freq, bar_time) 去重,重复保存同一数据不产生重复行;每条数据记录来源与写入时间(北京时间)。
   - 一个键只存一行,不同来源不并存:同一来源重复保存以后保存的为准;库内该行已有来源且与本次不同时不覆盖(不计入返回的行数);库内该行没有来源记录(旧库或保存时未给来源)时可被覆盖并记上本次来源。打开缺少来源列的旧数据库时自动补上。
   - 数据源状态(冷却结束时间、被拒绝次数、每日请求数)按数据源名字保存,满足 quantlab.datasource 的状态存储约定,重启后保留;超过 60 天的每日请求数记录在写入时清理。
-  - 数据集在登记里声明覆盖类型。区间型(daily、minute_*)用 missing_ranges / mark_covered 记录已获取的时间段;快照型(stock_list、adj_factors)用 mark_snapshot / snapshot_info / snapshot_stale 记录最近一次获取。save_stocks、save_adj_factors 保存时自动记录快照。stock_list 的有效天数为 1 天。旧库的股票列表更新时间自动迁入。
+  - 数据集在登记里声明覆盖类型。区间型(daily、daily_status、minute_*)用 missing_ranges / mark_covered 记录已获取的时间段;快照型(stock_list、trade_calendar、adj_factors)用 mark_snapshot / snapshot_info / snapshot_stale 记录最近一次获取。save_stocks、save_adj_factors 保存时自动记录快照。stock_list 的有效天数为 1 天。旧库的股票列表更新时间自动迁入。
   - missing_ranges、covered_ranges、mark_covered 的 dataset 只接受区间型数据集;mark_snapshot、snapshot_info、snapshot_stale 的 dataset 只接受快照型数据集;否则抛 InvalidDatasetError。
   - save_stocks 对已有股票更新名称、状态等字段;新数据中缺失的上市日期、退市日期不覆盖已有值;新数据中没有的股票保留。
   - save_daily_bars、save_minute_bars 先按 quantlab.models 校验;开盘、最高、最低、收盘有空值、收盘价不大于 0、最高价低于最低价的行被丢弃,不存入。
@@ -180,3 +269,7 @@ tests:
   - save_adj_factors(新数据) → 整体替换,行数等于最新一次。
   - adjust/dataset/symbol 非法值 → 分别抛 InvalidAdjustError/InvalidDatasetError/InvalidSymbolError;同一股票任意写法 → 结果相同。
   - 多线程并发 save/query → 不报错且结果完整。
+  - save_trade_calendar → 整体替换并记录快照,query_trade_calendar 区间过滤正确;save_daily_status / query_daily_status → 去重、升序、来源规则同日 K,停牌日保留;mark_covered / missing_ranges 对 daily_status 与 daily 互不影响。
+  - units_ensure → 重复登记不新增、顺序保留、返回新增数;units_next → 只返回 pending 与到期的 failed,按数据集先后与登记顺序,不返回 gave_up、running、done 与不在 datasets 里的数据集;unit_update(count_attempt=True) → 尝试次数加 1,done 清除 error;units_retry → 只改 failed 与 gave_up 并清零次数;units_reset_running → 全部 running 回到 pending;关闭后重开 → 单元状态保留。
+  - unit_counts → 各状态计数正确;units_list → 状态过滤、最近更新在前、总数正确;stock_progress → 板块、关键字、状态过滤与分页正确,status 的优先级为 failed > done > running > queued,只含股票列表里的股票;stock_units → 返回该股票各数据集的单元。
+  - get_flag / set_flag → 读写一致、可覆盖,重启后保留,缺省返回 default。

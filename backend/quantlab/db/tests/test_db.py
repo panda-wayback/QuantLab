@@ -570,7 +570,10 @@ def test_dataset_kind_mismatch_raises(db):
 
 def test_datasets_registry(db):
     specs = {s.name: s for s in db.datasets()}
-    assert set(specs) == {"stock_list", "daily", "minute_5", "minute_15", "minute_30", "minute_60", "adj_factors"}
+    assert set(specs) == {
+        "stock_list", "trade_calendar", "daily", "daily_status",
+        "minute_5", "minute_15", "minute_30", "minute_60", "adj_factors",
+    }
     assert specs["daily"].coverage == "range" and specs["daily"].time_field == "trade_date"
     assert specs["stock_list"].coverage == "snapshot" and specs["stock_list"].ttl_days == 1
     assert specs["adj_factors"].single_source is True

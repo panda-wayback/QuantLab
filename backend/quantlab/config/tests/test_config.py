@@ -26,7 +26,14 @@ def test_defaults():
         "daily_bars": ["baostock", "akshare", "tencent"],
         "adj_factors": ["baostock", "akshare"],
         "minute_bars": ["baostock"],
+        "trade_calendar": ["baostock", "akshare"],
+        "daily_status": ["baostock"],
     }
+    assert s.backfill_enabled is True
+    assert s.backfill_extra_interval == 1.0
+    assert s.backfill_batch == 20
+    assert s.backfill_max_attempts == 3
+    assert s.backfill_retry_hours == [1, 6, 24]
 
 
 def test_yaml_overrides_and_keeps_other_defaults(tmp_path):
@@ -52,7 +59,7 @@ def test_yaml_sources_replace_defaults(tmp_path):
     f = tmp_path / "c.yaml"
     f.write_text(
         "sources:\n  baostock: quantlab.datasource.baostock\n"
-        "priority:\n  daily_bars: [baostock]\n  adj_factors: [baostock]\n",
+        "priority:\n  daily_bars: [baostock]\n  adj_factors: [baostock]\n  trade_calendar: [baostock]\n",
         encoding="utf-8",
     )
     s = load_settings(f, env={})
@@ -141,3 +148,48 @@ def test_yaml_invalid_value(tmp_path):
 def test_invalid_values(env):
     with pytest.raises(ConfigError):
         load_settings(env=env)
+
+
+def test_backfill_env_switch():
+    assert load_settings(env={"QUANTLAB_BACKFILL": "0"}).backfill_enabled is False
+    assert load_settings(env={"QUANTLAB_BACKFILL": "1"}).backfill_enabled is True
+    with pytest.raises(ConfigError):
+        load_settings(env={"QUANTLAB_BACKFILL": "maybe"})
+
+
+def test_backfill_yaml_values(tmp_path):
+    f = tmp_path / "c.yaml"
+    f.write_text(
+        "backfill_batch: 5\nbackfill_max_attempts: 2\nbackfill_retry_hours: [2]\n"
+        "backfill_extra_interval: 0\n",
+        encoding="utf-8",
+    )
+    s = load_settings(f, env={})
+    assert (s.backfill_batch, s.backfill_max_attempts) == (5, 2)
+    assert s.backfill_retry_hours == [2]
+    assert s.backfill_extra_interval == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "backfill_batch: 0\n",
+        "backfill_max_attempts: 0\n",
+        "backfill_extra_interval: -1\n",
+        "backfill_retry_hours: []\n",
+        "backfill_retry_hours: [1, 0]\n",
+    ],
+)
+def test_backfill_invalid_values(tmp_path, text):
+    f = tmp_path / "c.yaml"
+    f.write_text(text, encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_settings(f, env={})
+
+
+def test_priority_accepts_new_datasets(tmp_path):
+    f = tmp_path / "c.yaml"
+    f.write_text("priority:\n  trade_calendar: [akshare]\n", encoding="utf-8")
+    s = load_settings(f, env={})
+    assert s.priority["trade_calendar"] == ["akshare"]
+    assert s.priority["daily_status"] == ["baostock"]

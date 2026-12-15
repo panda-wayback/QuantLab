@@ -1,44 +1,50 @@
 name: quantlab.backend
-function: 后端:A 股 K 线数据的本地存储与 HTTP 查询服务。
+function: 后端:A 股数据的本地存储、HTTP 查询服务与后台数据补全。
 modules:
   - path: quantlab/models
-    function: 共享的 K 线与股票数据格式、校验规则和股票代码规范。
+    function: 共享的 K 线、交易日历、每日状态与股票数据格式、校验规则和股票代码规范。
   - path: quantlab/config
     function: 加载并校验服务配置(默认值、YAML 文件、环境变量)。
   - path: quantlab/db
-    function: DuckDB 本地数据库的读写:按登记的数据集保存股票列表、日 K、分钟 K、复权因子及其来源与获取记录,并按除权、前复权、后复权查询 K 线。
+    function: DuckDB 本地数据库的读写:按登记的数据集保存股票列表、交易日历、日 K、每日状态、分钟 K、复权因子及其来源与获取记录,按除权、前复权、后复权查询 K 线,并保存后台补全的单元状态与进度统计。
   - path: quantlab/datasource
     function: 数据源框架:数据源插件的约定与能力声明、按配置加载插件、按能力与优先级选源并在失败时换源、每个源独立的串行请求、限速、频率预算与落盘的冷却。
   - path: quantlab/sync
-    function: 后台下载:把数据库缺的区间提交为下载任务,单个执行者按任务排队串行向数据源取数,逐小段写入并记为已获取,可查询进度与取消。
+    function: 后台下载:把数据库缺的区间或快照提交为下载任务,单个执行者按两级优先级(用户、补全)排队串行向数据源取数,逐小段写入并记为已获取,可查询进度、取消与暂停补全。
   - path: quantlab/adapter
     function: 统一取数入口:读取只看本地数据库并报告缺失区间,缺的部分按 fetch 模式不取、后台下载或等待下载完成;返回股票列表、日 K 与分钟 K 及下载任务状态。
+  - path: quantlab/backfill
+    function: 后台补全:登记各数据集的补全单元,规划缺口并以低优先级提交下载,失败重试,暂停与继续,统计整体、数据集与股票的补全进度。
   - path: quantlab/api
-    function: HTTP 接口:股票列表、日 K、分钟 K(含缺失区间与后台下载任务)、下载任务的查询与取消,数据一律经 adapter 取得。
+    function: HTTP 接口:股票列表、日 K、分钟 K(含缺失区间与后台下载任务)、下载任务的查询与取消、后台补全的进度查询与控制;行情数据经 adapter 取得,补全经 backfill。
 input:
   - name: python -m quantlab [--config FILE] [--host HOST] [--port PORT]
     type: "--config: str(YAML 配置文件,缺省按 quantlab.config 的规则);--host: str(默认 127.0.0.1);--port: int(默认 8000)"
-    desc: 在 backend 目录下启动 HTTP 服务:按配置打开数据库,组装 adapter 与 api 并运行,按 Ctrl+C 退出。
-  - name: quantlab.server.build_app(settings, sources=None)
-    type: "settings: quantlab.config.Settings;sources: 数据源插件|list[数据源插件]|quantlab.datasource.DataSources|None(None 表示按配置加载)"
-    desc: 按配置打开数据库,组装 adapter 与 api,返回 FastAPI 应用;应用关闭时关闭 adapter 与数据库。
+    desc: 在 backend 目录下启动 HTTP 服务:按配置打开数据库,组装 datasource、sync、adapter、backfill 与 api 并运行,按 Ctrl+C 退出;settings.backfill_enabled 为 True 时服务启动后自动开始后台补全。
+  - name: quantlab.server.build_app(settings, sources=None, start_backfill=None)
+    type: "settings: quantlab.config.Settings;sources: 数据源插件|list[数据源插件]|quantlab.datasource.DataSources|None(None 表示按配置加载);start_backfill: bool|None(None 表示取 settings.backfill_enabled)"
+    desc: 按配置打开数据库,创建共用的 DataSources 与 SyncService,组装 adapter、backfill 与 api,返回 FastAPI 应用;应用启动时(而不是 build_app 时)按 start_backfill 启动补全;应用关闭时依次停止补全、关闭 adapter、sync、数据源与数据库。
 output:
   - name: python -m quantlab
     type: "HTTP 服务"
-    desc: 提供 quantlab.api 定义的全部查询接口。
+    desc: 提供 quantlab.api 定义的全部查询与补全控制接口。
   - name: quantlab.server.build_app
     type: "fastapi.FastAPI"
     desc: 可直接交给 ASGI 服务器或测试客户端使用的应用。
 contract:
   - 每个已登记 Module 的目录下有符合格式的 `interface.yaml`,上级 `modules` 中的 `function` 与其自身的 `function` 一致。
-  - 已登记 Module 之间的 `depends` 无循环依赖。读取(adapter→db)与下载(adapter→sync→datasource)分开:下载不阻塞读取。
+  - 已登记 Module 之间的 `depends` 无循环依赖。读取(adapter→db)与下载(adapter→sync→datasource)分开:下载不阻塞读取。用户查看(adapter)与后台补全(backfill)共用同一个 sync 与 datasource,只有一个下载执行者。
   - 只有 `quantlab/datasource` 下的插件访问各数据源 SDK(BaoStock、AKShare;腾讯经 AKShare),只有 `quantlab/db` 访问 DuckDB;其余 Module 经它们的接口取得数据。
-  - 服务只提供查询接口和取消下载任务;数据库文件同一时间只能由一个服务进程打开。
-  - 启动服务时不访问网络,也不启动下载;配置错误或数据库无法打开时启动失败并给出原因。
+  - 服务提供查询接口、取消下载任务与补全控制(暂停、继续、重试);数据库文件同一时间只能由一个服务进程打开。
+  - build_app 与创建各 Module 时不访问网络;服务启动后才开始后台补全(settings.backfill_enabled 为 False 或 start_backfill 为 False 时不启动,不访问网络也不下载);补全的下载优先级低于用户查看。配置错误或数据库无法打开时启动失败并给出原因。
+  - 关闭服务时先停止补全,再依次关闭 adapter、sync、数据源与数据库;已完成的补全进度保留,下次启动接着补。
 depends:
   - backend/quantlab/config
   - backend/quantlab/db
+  - backend/quantlab/datasource
+  - backend/quantlab/sync
   - backend/quantlab/adapter
+  - backend/quantlab/backfill
   - backend/quantlab/api
   - ext:uvicorn
 tests:
@@ -49,3 +55,6 @@ tests:
   - "Integration Test:用内存数据库和假数据源,经 Adapter 查询日 K、分钟 K:首次取数、再次查询不取数,三种复权结果符合 `quantlab/db` 的约定。"
   - "Integration Test:build_app 加假数据源,经 HTTP 用 fetch=wait 查询日 K 与分钟 K,首次触发取数、再次查询不取数,三种复权结果正确;应用关闭后数据库已关闭。"
   - "Integration Test:数据库文件已被另一个进程打开时,build_app 失败并给出原因。"
+  - "Integration Test:build_app 加假数据源并启动补全:股票列表补完后各股票的日 K、复权因子、每日状态自动补齐,GET /backfill/status 的进度随之增长直到 done;补全进行中用户查看另一只股票的日 K(fetch=background)优先于补全任务,数据可读。"
+  - "Integration Test:暂停补全后不再有新的取数,重启(同一数据库)后仍为暂停,继续后接着补且已完成的单元不重做;start_backfill=False 时不访问数据源。"
+  - "Integration Test:应用关闭 → 先停补全再关数据库,不报错。"

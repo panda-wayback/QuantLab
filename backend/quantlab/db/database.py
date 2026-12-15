@@ -10,6 +10,7 @@ import pandas as pd
 
 from quantlab.db.datasets import DATASET_SPECS, RANGE, SNAPSHOT, DatasetSpec, get_spec, range_names
 from quantlab.db.errors import DbError, InvalidAdjustError, InvalidDatasetError
+from quantlab.db.units import UNIT_STATES, StockProgress, UnitInfo
 from quantlab.models import (
     MINUTE_FREQS,
     InvalidFreqError,
@@ -17,7 +18,9 @@ from quantlab.models import (
     normalize_symbol,
     validate_adj_factors,
     validate_daily_bars,
+    validate_daily_status,
     validate_minute_bars,
+    validate_trade_calendar,
 )
 
 DATASETS = range_names()  # 区间型数据集
@@ -59,6 +62,17 @@ _SCHEMA = [
         refusal_count INTEGER, last_refused_at TIMESTAMP)""",
     """CREATE TABLE IF NOT EXISTS source_requests (
         source VARCHAR, day DATE, count INTEGER, PRIMARY KEY (source, day))""",
+    """CREATE TABLE IF NOT EXISTS trade_calendar (
+        trade_date DATE PRIMARY KEY, is_trading BOOLEAN, source VARCHAR, updated_at TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS daily_status (
+        symbol VARCHAR, trade_date DATE, is_st BOOLEAN, trade_status BOOLEAN,
+        pe_ttm DOUBLE, pb_mrq DOUBLE, ps_ttm DOUBLE, pcf_ttm DOUBLE,
+        source VARCHAR, updated_at TIMESTAMP, PRIMARY KEY (symbol, trade_date))""",
+    """CREATE TABLE IF NOT EXISTS backfill_units (
+        dataset VARCHAR, key VARCHAR, seq BIGINT, state VARCHAR, attempts INTEGER,
+        error VARCHAR, next_try_at TIMESTAMP, updated_at TIMESTAMP,
+        PRIMARY KEY (dataset, key))""",
+    "CREATE TABLE IF NOT EXISTS flags (name VARCHAR PRIMARY KEY, value VARCHAR)",
     "ALTER TABLE stocks ADD COLUMN IF NOT EXISTS source VARCHAR",  # 旧库升级
     "ALTER TABLE daily_bars ADD COLUMN IF NOT EXISTS source VARCHAR",
     "ALTER TABLE minute_bars ADD COLUMN IF NOT EXISTS source VARCHAR",
@@ -543,6 +557,303 @@ class Database:
                 self._con.rollback()
                 raise
         return len(out)
+
+    # ---- 交易日历与每日状态 ----
+
+    def save_trade_calendar(self, df: pd.DataFrame, source: str | None = None) -> int:
+        out = validate_trade_calendar(df)
+        with self._lock:
+            self._con.begin()
+            try:
+                self._con.execute("DELETE FROM trade_calendar")
+                if len(out):
+                    self._insert_df(
+                        """INSERT INTO trade_calendar (trade_date, is_trading, source, updated_at)
+                           SELECT CAST(trade_date AS DATE), is_trading, ?, ? FROM _incoming""",
+                        out,
+                        [source, _now()],
+                    )
+                self._write_snapshot("trade_calendar", "", source)
+                self._con.commit()
+            except Exception:
+                self._con.rollback()
+                raise
+        return len(out)
+
+    def query_trade_calendar(self, start: date | None = None, end: date | None = None) -> pd.DataFrame:
+        where, params = [], []
+        if start is not None:
+            where.append("trade_date >= ?")
+            params.append(_as_date(start))
+        if end is not None:
+            where.append("trade_date <= ?")
+            params.append(_as_date(end))
+        sql = "SELECT trade_date, is_trading FROM trade_calendar"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        with self._lock:
+            raw = self._con.execute(sql + " ORDER BY trade_date", params).df()
+        return validate_trade_calendar(raw)
+
+    def save_daily_status(self, df: pd.DataFrame, source: str | None = None) -> int:
+        src = df.copy()
+        if "symbol" in src:
+            src["symbol"] = src["symbol"].map(normalize_symbol)
+        out = validate_daily_status(src).drop_duplicates(["symbol", "trade_date"], keep="last")
+        if out.empty:
+            return 0
+        with self._lock:
+            skipped = self._count_other_source(
+                "daily_status",
+                "t.symbol = i.symbol AND t.trade_date = CAST(i.trade_date AS DATE)",
+                out,
+                source,
+            )
+            self._insert_df(
+                """INSERT INTO daily_status
+                   (symbol, trade_date, is_st, trade_status, pe_ttm, pb_mrq, ps_ttm, pcf_ttm,
+                    source, updated_at)
+                   SELECT symbol, CAST(trade_date AS DATE), is_st, trade_status, pe_ttm, pb_mrq,
+                          ps_ttm, pcf_ttm, ?, ?
+                   FROM _incoming
+                   ON CONFLICT (symbol, trade_date) DO UPDATE SET
+                     is_st = excluded.is_st, trade_status = excluded.trade_status,
+                     pe_ttm = excluded.pe_ttm, pb_mrq = excluded.pb_mrq,
+                     ps_ttm = excluded.ps_ttm, pcf_ttm = excluded.pcf_ttm,
+                     source = excluded.source, updated_at = excluded.updated_at
+                   WHERE """
+                + _KEEP_OTHER_SOURCE.format(t="daily_status"),
+                out,
+                [source, _now()],
+            )
+        return len(out) - skipped
+
+    def query_daily_status(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        sym = normalize_symbol(symbol)
+        with self._lock:
+            raw = self._con.execute(
+                """SELECT symbol, trade_date, is_st, trade_status, pe_ttm, pb_mrq, ps_ttm, pcf_ttm
+                   FROM daily_status
+                   WHERE symbol = ? AND trade_date BETWEEN ? AND ?
+                   ORDER BY trade_date""",
+                [sym, _as_date(start), _as_date(end)],
+            ).df()
+        return validate_daily_status(raw)
+
+    # ---- 补全单元与标记 ----
+
+    @staticmethod
+    def _row_to_unit(r) -> UnitInfo:
+        return UnitInfo(
+            dataset=r[0], key=r[1], state=r[2], attempts=r[3] or 0,
+            error=r[4], next_try_at=r[5], updated_at=r[6],
+        )
+
+    _UNIT_COLS = "dataset, key, state, attempts, error, next_try_at, updated_at"
+
+    def units_ensure(self, units: list[tuple[str, str]]) -> int:
+        added = 0
+        with self._lock:
+            seq = self._con.execute("SELECT COALESCE(max(seq), 0) FROM backfill_units").fetchall()[0][0]
+            self._con.begin()
+            try:
+                for dataset, key in units:
+                    exists = self._con.execute(
+                        "SELECT 1 FROM backfill_units WHERE dataset = ? AND key = ?", [dataset, key]
+                    ).fetchall()
+                    if exists:
+                        continue
+                    seq += 1
+                    self._con.execute(
+                        "INSERT INTO backfill_units VALUES (?, ?, ?, 'pending', 0, NULL, NULL, ?)",
+                        [dataset, key, seq, _now()],
+                    )
+                    added += 1
+                self._con.commit()
+            except Exception:
+                self._con.rollback()
+                raise
+        return added
+
+    def units_next(self, datasets: list[str], now: datetime, limit: int) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        with self._lock:
+            for ds in datasets:
+                if len(out) >= limit:
+                    break
+                rows = self._con.execute(
+                    """SELECT dataset, key FROM backfill_units
+                       WHERE dataset = ? AND (state = 'pending'
+                             OR (state = 'failed' AND (next_try_at IS NULL OR next_try_at <= ?)))
+                       ORDER BY seq LIMIT ?""",
+                    [ds, now, limit - len(out)],
+                ).fetchall()
+                out.extend((r[0], r[1]) for r in rows)
+        return out
+
+    def unit_update(
+        self,
+        dataset: str,
+        key: str,
+        state: str,
+        error: str | None = None,
+        next_try_at: datetime | None = None,
+        count_attempt: bool = False,
+    ) -> None:
+        if state not in UNIT_STATES:
+            raise ValueError(f"未知的单元状态: {state!r}")
+        if state == "done":
+            error, next_try_at = None, None
+        with self._lock:
+            self._con.execute(
+                """UPDATE backfill_units SET state = ?, error = ?, next_try_at = ?,
+                       attempts = attempts + ?, updated_at = ?
+                   WHERE dataset = ? AND key = ?""",
+                [state, error, next_try_at, 1 if count_attempt else 0, _now(), dataset, key],
+            )
+
+    def unit_get(self, dataset: str, key: str) -> UnitInfo | None:
+        with self._lock:
+            rows = self._con.execute(
+                f"SELECT {self._UNIT_COLS} FROM backfill_units WHERE dataset = ? AND key = ?",
+                [dataset, key],
+            ).fetchall()
+        return self._row_to_unit(rows[0]) if rows else None
+
+    def unit_counts(self, dataset: str | None = None) -> dict[str, dict[str, int]]:
+        sql = "SELECT dataset, state, count(*) FROM backfill_units"
+        params: list = []
+        if dataset is not None:
+            sql += " WHERE dataset = ?"
+            params.append(dataset)
+        with self._lock:
+            rows = self._con.execute(sql + " GROUP BY dataset, state", params).fetchall()
+        out: dict[str, dict[str, int]] = {}
+        for ds, st, n in rows:
+            out.setdefault(ds, {s: 0 for s in UNIT_STATES})[st] = n
+        return out
+
+    def units_list(
+        self,
+        states: list[str] | None = None,
+        dataset: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[UnitInfo], int]:
+        where, params = [], []
+        if states:
+            where.append("state IN (" + ", ".join("?" * len(states)) + ")")
+            params += list(states)
+        if dataset is not None:
+            where.append("dataset = ?")
+            params.append(dataset)
+        cond = (" WHERE " + " AND ".join(where)) if where else ""
+        with self._lock:
+            total = self._con.execute(f"SELECT count(*) FROM backfill_units{cond}", params).fetchall()[0][0]
+            rows = self._con.execute(
+                f"SELECT {self._UNIT_COLS} FROM backfill_units{cond} "
+                "ORDER BY updated_at DESC, seq DESC LIMIT ? OFFSET ?",
+                params + [_NO_LIMIT if limit is None else limit, offset],
+            ).fetchall()
+        return [self._row_to_unit(r) for r in rows], total
+
+    def units_retry(self, dataset: str | None = None, key: str | None = None) -> int:
+        where, params = ["state IN ('failed', 'gave_up')"], []
+        if dataset is not None:
+            where.append("dataset = ?")
+            params.append(dataset)
+        if key is not None:
+            where.append("key = ?")
+            params.append(key)
+        cond = " AND ".join(where)
+        with self._lock:
+            n = self._con.execute(f"SELECT count(*) FROM backfill_units WHERE {cond}", params).fetchall()[0][0]
+            self._con.execute(
+                f"UPDATE backfill_units SET state = 'pending', attempts = 0, next_try_at = NULL, "
+                f"updated_at = ? WHERE {cond}",
+                [_now()] + params,
+            )
+        return n
+
+    def units_reset_running(self) -> int:
+        with self._lock:
+            n = self._con.execute(
+                "SELECT count(*) FROM backfill_units WHERE state = 'running'"
+            ).fetchall()[0][0]
+            self._con.execute(
+                "UPDATE backfill_units SET state = 'pending', updated_at = ? WHERE state = 'running'",
+                [_now()],
+            )
+        return n
+
+    _BOARD_SQL = (
+        "CASE WHEN s.exchange = 'BJ' THEN '北交所' "
+        "WHEN left(s.symbol, 3) IN ('688', '689') THEN '科创板' "
+        "WHEN left(s.symbol, 3) IN ('300', '301') THEN '创业板' ELSE '主板' END"
+    )
+
+    def stock_progress(
+        self,
+        keyword: str | None = None,
+        status: str | None = None,
+        board: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[StockProgress], int]:
+        inner = f"""
+            SELECT s.symbol AS symbol, s.name AS name, s.exchange AS exchange,
+                   {self._BOARD_SQL} AS board, s.status AS list_status,
+                   count(u.key) AS total,
+                   count(*) FILTER (WHERE u.state = 'done') AS done,
+                   count(*) FILTER (WHERE u.state = 'running') AS running,
+                   count(*) FILTER (WHERE u.state IN ('failed', 'gave_up')) AS failed
+            FROM stocks s LEFT JOIN backfill_units u ON u.key = s.symbol
+            {{where}}
+            GROUP BY s.symbol, s.name, s.exchange, s.status"""
+        where, params = [], []
+        if keyword:
+            where.append("(strpos(lower(s.symbol), lower(?)) > 0 OR strpos(lower(s.name), lower(?)) > 0)")
+            params += [keyword, keyword]
+        inner = inner.replace("{where}", ("WHERE " + " AND ".join(where)) if where else "")
+        outer = f"""
+            SELECT *, CASE WHEN failed > 0 THEN 'failed'
+                           WHEN total > 0 AND done = total THEN 'done'
+                           WHEN done > 0 OR running > 0 THEN 'running'
+                           ELSE 'queued' END AS status
+            FROM ({inner}) t"""
+        cond, cparams = [], []
+        if board is not None:
+            cond.append("board = ?")
+            cparams.append(board)
+        wrapped = f"SELECT * FROM ({outer}) w"
+        if status is not None:
+            cond.append("status = ?")
+            cparams.append(status)
+        if cond:
+            wrapped += " WHERE " + " AND ".join(cond)
+        with self._lock:
+            total = self._con.execute(f"SELECT count(*) FROM ({wrapped}) c", params + cparams).fetchall()[0][0]
+            rows = self._con.execute(
+                wrapped + " ORDER BY symbol LIMIT ? OFFSET ?", params + cparams + [limit, offset]
+            ).fetchall()
+        return [StockProgress(*r) for r in rows], total
+
+    def stock_units(self, symbol: str) -> list[UnitInfo]:
+        sym = normalize_symbol(symbol)
+        with self._lock:
+            rows = self._con.execute(
+                f"SELECT {self._UNIT_COLS} FROM backfill_units WHERE key = ? ORDER BY seq", [sym]
+            ).fetchall()
+        return [self._row_to_unit(r) for r in rows]
+
+    def get_flag(self, name: str, default: str | None = None) -> str | None:
+        with self._lock:
+            rows = self._con.execute("SELECT value FROM flags WHERE name = ?", [name]).fetchall()
+        return rows[0][0] if rows else default
+
+    def set_flag(self, name: str, value: str) -> None:
+        with self._lock:
+            self._con.execute("INSERT OR REPLACE INTO flags (name, value) VALUES (?, ?)", [name, value])
 
     # ---- 查询 ----
 

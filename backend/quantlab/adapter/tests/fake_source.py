@@ -8,19 +8,23 @@ from datetime import date
 
 import pandas as pd
 
-from quantlab.datasource import Capability, Limits
+from quantlab.datasource import Capability, Limits, SourceRefusedError
 from quantlab.models import (
     StockInfo,
     empty_adj_factors,
     empty_daily_bars,
+    empty_daily_status,
     empty_minute_bars,
+    empty_trade_calendar,
 )
 
 
 class FakeSource:
     capabilities = [
         Capability("stock_list"),
-        Capability("daily_bars", max_bars=261),
+        Capability("trade_calendar"),
+        Capability("daily_bars", max_bars=261, bulk_bars=2610),
+        Capability("daily_status", max_bars=261, bulk_bars=2610),
         Capability("minute_bars", freqs=(5, 15, 30, 60), max_bars=960),
         Capability("adj_factors"),
     ]
@@ -28,14 +32,18 @@ class FakeSource:
     limits = Limits(request_interval=0, retries=0, retry_wait=0, cooldown_minutes=30)
 
     def __init__(
-        self, stocks=None, daily=None, minute=None, factors=None, delay=0.0, name="fake"
+        self, stocks=None, daily=None, minute=None, factors=None, delay=0.0, name="fake",
+        calendar=None, status=None,
     ):
         self.name = name
         self.stocks: list[StockInfo] = stocks or []
         self.daily: dict[str, pd.DataFrame] = daily or {}
         self.minute: dict[tuple[str, int], pd.DataFrame] = minute or {}
         self.factors: dict[str, pd.DataFrame] = factors or {}
+        self.calendar = calendar
+        self.status: dict[str, pd.DataFrame] = status or {}
         self.delay = delay
+        self.refuse_next = 0  # 接下来这么多次请求抛 SourceRefusedError(模拟被拒绝)
         self.calls: list[tuple] = []
         self.call_times: list[float] = []
         self.fail_next: dict[str, int] = {}  # 方法名 -> 接下来要失败的次数
@@ -46,6 +54,9 @@ class FakeSource:
         with self._lock:
             self.calls.append((method, *args))
             self.call_times.append(time.monotonic())
+            if self.refuse_next > 0:
+                self.refuse_next -= 1
+                raise SourceRefusedError(f"{method} 模拟被拒绝")
             if self.fail_next.get(method, 0) > 0:
                 self.fail_next[method] -= 1
                 raise RuntimeError(f"{method} 模拟失败")
@@ -55,6 +66,17 @@ class FakeSource:
     def fetch(self, dataset: str, **p):
         if dataset == "stock_list":
             return self.list_stocks()
+        if dataset == "trade_calendar":
+            self._enter("fetch_trade_calendar")
+            return empty_trade_calendar() if self.calendar is None else self.calendar.copy()
+        if dataset == "daily_status":
+            self._enter("fetch_daily_status", p["symbol"], p["start"], p["end"])
+            df = self.status.get(p["symbol"])
+            if df is None:
+                return empty_daily_status()
+            days = df["trade_date"]
+            mask = (days >= pd.Timestamp(p["start"])) & (days <= pd.Timestamp(p["end"]))
+            return df[mask].reset_index(drop=True)
         if dataset == "daily_bars":
             return self.fetch_daily_bars(p["symbol"], p["start"], p["end"])
         if dataset == "minute_bars":

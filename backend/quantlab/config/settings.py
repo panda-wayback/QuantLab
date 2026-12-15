@@ -14,7 +14,14 @@ class ConfigError(ValueError):
     """配置文件缺失或格式错误、环境变量值非法、取值越界。"""
 
 
-DATASETS = ("stock_list", "daily_bars", "minute_bars", "adj_factors")
+DATASETS = (
+    "stock_list",
+    "daily_bars",
+    "minute_bars",
+    "adj_factors",
+    "trade_calendar",
+    "daily_status",
+)
 
 DEFAULT_SOURCES = {
     "baostock": "quantlab.datasource.baostock",
@@ -26,6 +33,8 @@ DEFAULT_PRIORITY = {
     "daily_bars": ["baostock", "akshare", "tencent"],
     "adj_factors": ["baostock", "akshare"],
     "minute_bars": ["baostock"],
+    "trade_calendar": ["baostock", "akshare"],
+    "daily_status": ["baostock"],
 }
 
 
@@ -39,10 +48,21 @@ class Settings(BaseModel):
     retries: int | None = Field(default=None, ge=0)
     retry_wait: float | None = Field(default=None, ge=0)
     max_fetch_requests: int = Field(default=16, ge=1)
+    backfill_enabled: bool = True
+    backfill_extra_interval: float = Field(default=1.0, ge=0)
+    backfill_batch: int = Field(default=20, ge=1)
+    backfill_max_attempts: int = Field(default=3, ge=1)
+    backfill_retry_hours: list[float] = Field(default_factory=lambda: [1, 6, 24])
     sources: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_SOURCES))
     priority: dict[str, list[str]] = Field(
         default_factory=lambda: {k: list(v) for k, v in DEFAULT_PRIORITY.items()}
     )
+
+    @model_validator(mode="after")
+    def _check_backfill(self) -> Settings:
+        if not self.backfill_retry_hours or any(h <= 0 for h in self.backfill_retry_hours):
+            raise ValueError("backfill_retry_hours 必须非空且各项大于 0")
+        return self
 
     @model_validator(mode="after")
     def _check_priority(self) -> Settings:
@@ -64,7 +84,17 @@ _ENV_FIELDS = {
     "QUANTLAB_RETRIES": ("retries", int),
     "QUANTLAB_RETRY_WAIT": ("retry_wait", float),
     "QUANTLAB_MAX_FETCH_REQUESTS": ("max_fetch_requests", int),
+    "QUANTLAB_BACKFILL": ("backfill_enabled", "_bool"),
 }
+
+
+def _parse_bool(value: str) -> bool:
+    v = value.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(value)
 
 
 def load_settings(
@@ -95,7 +125,7 @@ def load_settings(
         value = env.get(key)
         if value is not None and value != "":
             try:
-                data[field] = conv(value)
+                data[field] = _parse_bool(value) if conv == "_bool" else conv(value)
             except (TypeError, ValueError) as e:
                 raise ConfigError(f"环境变量 {key} 格式错误: {value!r}") from e
 

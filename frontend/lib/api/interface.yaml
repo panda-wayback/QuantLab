@@ -1,5 +1,5 @@
 name: quantlab.frontend.api
-function: 后端 HTTP 客户端:查询股票、读取 K 线(含缺失区间与后台下载任务)、查询与取消下载任务,统一错误。
+function: 后端 HTTP 客户端:查询股票、读取 K 线(含缺失区间与后台下载任务)、查询与取消下载任务、查询补全进度并暂停继续重试,统一错误。
 modules: []
 input:
   - name: KlineApi(baseUrl, client)
@@ -20,6 +20,30 @@ input:
   - name: KlineApi.cancelTask(id)
     type: "id: int"
     desc: 请求 DELETE /sync/tasks/{id}。
+  - name: KlineApi.fetchBackfillStatus()
+    type: 无参数
+    desc: 请求 GET /backfill/status。
+  - name: KlineApi.fetchBackfillDatasets()
+    type: 无参数
+    desc: 请求 GET /backfill/datasets。
+  - name: KlineApi.fetchBackfillStocks(keyword=null, status=null, board=null, limit=50, offset=0)
+    type: "keyword: String|null;status: String|null;board: String|null;limit: int;offset: int"
+    desc: 请求 GET /backfill/stocks,空值不传。
+  - name: KlineApi.fetchBackfillStock(symbol)
+    type: "symbol: String"
+    desc: 请求 GET /backfill/stocks/{symbol}。
+  - name: KlineApi.fetchBackfillFailures(limit=50, offset=0)
+    type: "limit: int;offset: int"
+    desc: 请求 GET /backfill/failures。
+  - name: KlineApi.fetchBackfillSources()
+    type: 无参数
+    desc: 请求 GET /backfill/sources。
+  - name: KlineApi.pauseBackfill() / KlineApi.resumeBackfill()
+    type: 无参数
+    desc: 请求 POST /backfill/pause、POST /backfill/resume。
+  - name: KlineApi.retryBackfill(dataset=null, key=null)
+    type: "dataset: String|null;key: String|null"
+    desc: 请求 POST /backfill/retry,空值不传。
 output:
   - name: KlineApi.fetchStock
     type: "Stock"
@@ -33,14 +57,37 @@ output:
   - name: KlineApi.fetchTask / KlineApi.cancelTask
     type: "DownloadTask"
     desc: 任务当前状态。
+  - name: KlineApi.fetchBackfillStatus / KlineApi.pauseBackfill / KlineApi.resumeBackfill
+    type: "BackfillStatus(state, total, done, running, pending, failed, etaSeconds, retryAt)"
+    desc: 整体补全状态(暂停与继续返回操作后的状态)。
+  - name: KlineApi.fetchBackfillDatasets
+    type: "List<DatasetProgress>(dataset, label, total, done, running, pending, failed)"
+    desc: 各数据集进度。
+  - name: KlineApi.fetchBackfillStocks
+    type: "StockPage(total: int;items: List<StockProgress>);StockProgress(symbol, name, exchange, board, listStatus, status, done, total, dailyProgress)"
+    desc: 股票列表的一页。
+  - name: KlineApi.fetchBackfillStock
+    type: "StockDetail(symbol, name, status, dailyProgress, units: List<UnitInfo>)"
+    desc: 一只股票各数据集的补全情况;UnitInfo 含 dataset、state、attempts、error、nextTryAt。
+  - name: KlineApi.fetchBackfillFailures
+    type: "FailurePage(total: int;items: List<UnitInfo>)"
+    desc: 失败项的一页;UnitInfo 另含 key、updatedAt。
+  - name: KlineApi.fetchBackfillSources
+    type: "Map<String, SourceStatus(cooldownUntil, requestsToday, refusalCount)>"
+    desc: 各数据源状态。
+  - name: KlineApi.retryBackfill
+    type: int
+    desc: 被重新排入的单元数。
 contract:
   - 只有本 Module 向后端发 HTTP 请求。
   - 后端返回 400、404、502 时抛 ApiException,message 为 detail 原文;422 为「请求参数有误」;其它状态码为「后端返回错误(状态码 N)」。
   - 无法连接后端抛 ApiException(isConnection=true),message 含「无法连接后端」与地址;超时(180 秒)为「请求超时,请稍后重试」;响应不是合法 JSON 为「后端返回了无法识别的数据」。
-  - 请求不修改后端数据,取消下载任务除外。
+  - 请求不修改后端数据,取消下载任务与补全控制(暂停、继续、重试)除外。
+  - 补全接口返回 404 时 ApiException 的 message 为 detail 原文(如「后台补全未启用」);其余错误映射同上。
 depends:
   - ext:http
 tests:
   - 地址规范化:去首尾空白与结尾 /,没写协议补 http://,空串仍为空。
   - 用假 HTTP 客户端:读取 K 线的路径、参数(含 fetch、freq、limit)与解析结果(bars、missing、tasks)符合约定;分钟 K 一次取满时用 offset 分页拼接。
   - fetchTask、cancelTask 的方法与路径正确;各状态码与连接失败映射为约定的错误。
+  - 补全接口:路径、方法与参数(空值不传、limit、offset)符合约定,响应解析成对应类型(时间字段为 null 或字符串、dailyProgress 为 null 或小数);pause、resume、retry 用 POST;404 抛 ApiException。

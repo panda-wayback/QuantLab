@@ -27,8 +27,13 @@ class FakeAk(types.ModuleType):
             if new
             else ("stock_zh_a_daily", "stock_zh_a_minute")
         )
+        setattr(self, "calendar_trade_date_hist_sina" if new else "tool_trade_date_hist_sina", self._calendar)
         setattr(self, daily, self._daily)
         setattr(self, minute, self._minute)
+
+    def _calendar(self):
+        self.calls.append(("calendar",))
+        return pd.DataFrame({"trade_date": ["2024-01-02", "2024-01-03", "2024-01-05"]})
 
     def _daily(self, symbol, start_date="19900101", end_date="21000118", adjust=""):
         self.calls.append((symbol, start_date, end_date, adjust))
@@ -105,10 +110,23 @@ def test_minute_filtered_by_date_and_amount_missing(ak):
     pd.testing.assert_frame_equal(df, validate_minute_bars(df))
 
 
+def test_trade_calendar_fills_non_trading_days(ak):
+    from quantlab.models import TRADE_CALENDAR_COLUMNS
+
+    df = create().fetch("trade_calendar")
+    assert list(df.columns) == TRADE_CALENDAR_COLUMNS
+    assert list(df["trade_date"].dt.strftime("%Y-%m-%d")) == [
+        "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"
+    ]
+    assert list(df["is_trading"]) == [True, True, False, True]
+
+
 def test_unsupported_dataset_and_bj_symbol(ak):
     src = create()
     with pytest.raises(ValueError):
         src.fetch("stock_list")
+    with pytest.raises(ValueError):
+        src.fetch("daily_status", symbol="600000.SH", start=date(2026, 1, 1), end=date(2026, 1, 2))
     with pytest.raises(ValueError):
         src.fetch("daily_bars", symbol="920000.BJ", start=date(2026, 1, 1), end=date(2026, 1, 2))
 
@@ -118,6 +136,9 @@ def test_capabilities_and_limits():
     assert src.name == "akshare"
     daily = [c for c in src.capabilities if c.dataset == "daily_bars"]
     assert len(daily) == 1 and daily[0].max_bars == 250 and daily[0].since is None
+    assert daily[0].bulk_bars == 10000
+    assert any(c.dataset == "trade_calendar" for c in src.capabilities)
+    assert not any(c.dataset == "daily_status" for c in src.capabilities)
     assert any(c.dataset == "adj_factors" for c in src.capabilities)
     minute = {c.freqs: c.recent_days for c in src.capabilities if c.dataset == "minute_bars"}
     assert minute == {(5,): 50, (15,): 160, (30,): 330, (60,): 650}

@@ -88,6 +88,24 @@ http.Response _ok(http.Request r, {int n = 3}) {
     final s = _stockByCode(r.url.pathSegments.last);
     return s == null ? _json('{"detail":"股票不存在"}', 404) : _json(jsonEncode(s));
   }
+  if (r.url.path == '/backfill/status') {
+    return _json(jsonEncode({
+      'state': 'running', 'total': 0, 'done': 0, 'running': 0,
+      'pending': 0, 'failed': 0, 'eta_seconds': null, 'retry_at': null,
+    }));
+  }
+  if (r.url.path.startsWith('/backfill/')) {
+    // 补全页的其它接口在专门的测试里提供,这里默认空数据
+    if (r.url.path == '/backfill/datasets') return _json('[]');
+    if (r.url.path == '/backfill/stocks') {
+      return _json(jsonEncode({'total': 0, 'items': []}));
+    }
+    if (r.url.path == '/backfill/failures') {
+      return _json(jsonEncode({'total': 0, 'items': []}));
+    }
+    if (r.url.path == '/backfill/sources') return _json('{}');
+    return _json('{"detail":"?"}', 404);
+  }
   return _json(_bars(n: n));
 }
 

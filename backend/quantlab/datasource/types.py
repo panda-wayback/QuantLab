@@ -3,7 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-DATASETS = ("stock_list", "daily_bars", "minute_bars", "adj_factors")
+DATASETS = (
+    "stock_list",
+    "trade_calendar",
+    "daily_bars",
+    "daily_status",
+    "minute_bars",
+    "adj_factors",
+)
 
 
 @dataclass(frozen=True)
@@ -14,17 +21,19 @@ class Capability:
     freqs: tuple[int, ...] | None = None  # 只对 minute_bars:支持的周期,None 不限
     since: date | None = None  # 最早可取日期
     recent_days: int | None = None  # 只能取最近 N 天内的数据
-    max_bars: int | None = None  # 单次请求最多返回的条数
+    max_bars: int | None = None  # 单次请求最多返回的条数(用户查看的小段)
+    bulk_bars: int | None = None  # 后台补全的大段请求最多返回的条数,None 与 max_bars 相同
 
-    def span_days(self, freq: int | None = None) -> int | None:
-        """由 max_bars 换算出的单次请求最长区间天数(保证区间内的条数不超过 max_bars)。"""
-        if self.max_bars is None:
+    def span_days(self, freq: int | None = None, bulk: bool = False) -> int | None:
+        """由 max_bars(bulk 且声明了 bulk_bars 时用 bulk_bars)换算出的单次请求最长区间天数。"""
+        bars = self.bulk_bars if (bulk and self.bulk_bars is not None) else self.max_bars
+        if bars is None:
             return None
-        if self.dataset == "daily_bars":
-            return max(1, self.max_bars * 7 // 5)  # 每 7 个自然日至多 5 个交易日
+        if self.dataset in ("daily_bars", "daily_status"):
+            return max(1, bars * 7 // 5)  # 每 7 个自然日至多 5 个交易日
         if self.dataset == "minute_bars" and freq:
             per_day = max(1, 240 // freq)  # 每个交易日的分钟 K 条数
-            return max(1, self.max_bars // per_day)  # 每个自然日至多一个交易日
+            return max(1, bars // per_day)  # 每个自然日至多一个交易日
         return None
 
     def covers(self, dataset: str, params: dict, today: date) -> bool:

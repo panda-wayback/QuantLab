@@ -21,7 +21,8 @@ class TencentSource:
     """腾讯日 K 数据源插件(经 AKShare):只提供不复权日 K;限速与重试由数据源框架负责。"""
 
     name = "tencent"
-    capabilities = [Capability("daily_bars", max_bars=250)]
+    # 实测一次可返回全历史(浦发银行 6449 行、平安银行 8496 行),单次上限按 10000 条声明
+    capabilities = [Capability("daily_bars", max_bars=250, bulk_bars=10000)]
     limits = Limits(
         request_interval=2.0,
         request_jitter=1.0,

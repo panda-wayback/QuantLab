@@ -11,12 +11,15 @@ const minuteLimit = 20000;
 
 /// 展示给用户的错误。
 class ApiException implements Exception {
-  ApiException(this.message, {this.isConnection = false});
+  ApiException(this.message, {this.isConnection = false, this.statusCode});
 
   final String message;
 
   /// 是否为无法连接后端(此时界面提供「去设置」)。
   final bool isConnection;
+
+  /// HTTP 状态码;不是 HTTP 错误(连接失败、超时等)时为 null。
+  final int? statusCode;
 
   @override
   String toString() => message;
@@ -103,6 +106,78 @@ class KlineApi {
     return DownloadTask.fromJson(json as Map<String, dynamic>);
   }
 
+  // ---- 后台补全 ----
+
+  Future<BackfillStatus> fetchBackfillStatus() async {
+    final json = await _get('/backfill/status');
+    return BackfillStatus.fromJson(json as Map<String, dynamic>);
+  }
+
+  Future<List<DatasetProgress>> fetchBackfillDatasets() async {
+    final json = await _get('/backfill/datasets');
+    return [
+      for (final e in json as List)
+        DatasetProgress.fromJson(e as Map<String, dynamic>),
+    ];
+  }
+
+  Future<StockPage> fetchBackfillStocks({
+    String? keyword,
+    String? status,
+    String? board,
+    int limit = 50,
+    int offset = 0,
+  }) async {
+    final json = await _get('/backfill/stocks', {
+      if (keyword != null && keyword.isNotEmpty) 'keyword': keyword,
+      'status': ?status,
+      'board': ?board,
+      'limit': '$limit',
+      'offset': '$offset',
+    });
+    return StockPage.fromJson(json as Map<String, dynamic>);
+  }
+
+  Future<StockDetail> fetchBackfillStock(String symbol) async {
+    final json = await _get('/backfill/stocks/${Uri.encodeComponent(symbol)}');
+    return StockDetail.fromJson(json as Map<String, dynamic>);
+  }
+
+  Future<FailurePage> fetchBackfillFailures({int limit = 50, int offset = 0}) async {
+    final json = await _get('/backfill/failures', {
+      'limit': '$limit',
+      'offset': '$offset',
+    });
+    return FailurePage.fromJson(json as Map<String, dynamic>);
+  }
+
+  Future<Map<String, SourceStatus>> fetchBackfillSources() async {
+    final json = await _get('/backfill/sources') as Map<String, dynamic>;
+    return {
+      for (final e in json.entries)
+        e.key: SourceStatus.fromJson(e.value as Map<String, dynamic>),
+    };
+  }
+
+  Future<BackfillStatus> pauseBackfill() async {
+    final json = await _get('/backfill/pause', null, 'POST');
+    return BackfillStatus.fromJson(json as Map<String, dynamic>);
+  }
+
+  Future<BackfillStatus> resumeBackfill() async {
+    final json = await _get('/backfill/resume', null, 'POST');
+    return BackfillStatus.fromJson(json as Map<String, dynamic>);
+  }
+
+  /// 把全部(或指定数据集与对象)失败、已放弃的单元重新排入补全,返回排入数量。
+  Future<int> retryBackfill({String? dataset, String? key}) async {
+    final json = await _get('/backfill/retry', {
+      'dataset': ?dataset,
+      'key': ?key,
+    }, 'POST');
+    return (json as Map<String, dynamic>)['retried'] as int;
+  }
+
   Future<dynamic> _get(
     String path, [
     Map<String, String>? query,
@@ -126,7 +201,10 @@ class KlineApi {
         );
         return data;
       }
-      throw ApiException(_errorMessage(resp));
+      throw ApiException(
+        _errorMessage(resp),
+        statusCode: resp.statusCode,
+      );
     } on ApiException {
       rethrow;
     } on TimeoutException {

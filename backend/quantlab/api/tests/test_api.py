@@ -251,7 +251,12 @@ def test_only_read_routes(env):
     assert c.delete("/stocks/600000").status_code == 405
     assert c.put("/stocks/600000").status_code == 405
     writes = {(m, r.path) for r in app.routes for m in getattr(r, "methods", set()) if m not in ("GET", "HEAD")}
-    assert writes == {("DELETE", "/sync/tasks/{task_id}")}  # 只有取消下载任务一个写操作
+    assert writes == {
+        ("DELETE", "/sync/tasks/{task_id}"),
+        ("POST", "/backfill/pause"),
+        ("POST", "/backfill/resume"),
+        ("POST", "/backfill/retry"),
+    }  # 只有取消下载任务与补全控制几个写操作
 
 
 # ---- 读写分离:fetch 参数与下载任务 ----
@@ -322,3 +327,92 @@ def test_cancel_task_endpoint_and_404(env):
     assert c.delete("/sync/tasks/999").status_code == 404
     assert c.get("/bars/daily", params={**BG, "fetch": "x"}).status_code == 422
     assert [t["id"] for t in c.get("/sync/tasks").json()] == [tid]
+
+
+# ---- /backfill/* ----
+
+
+def _bf_app():
+    from quantlab.api.tests.fake_backfill import FakeBackfill
+    from quantlab.config import Settings
+    from quantlab.db import Database
+
+    db = Database(":memory:")
+    src = FakeSource(stocks=list(STOCKS), daily={SYM: make_daily()})
+    adapter = Adapter(db, Settings(retries=0, request_interval=0), sources=src, now=lambda: CLOCK)
+    bf = FakeBackfill()
+    app = create_app(adapter, backfill=bf)
+    return TestClient(app), bf, adapter, db
+
+
+def test_backfill_status_datasets_sources(env):
+    c, bf, _, _ = _bf_app()
+    s = c.get("/backfill/status").json()
+    assert s == {"state": "running", "total": 100, "done": 40, "running": 5,
+                 "pending": 50, "failed": 5, "eta_seconds": 3600,
+                 "retry_at": "2026-12-14 12:00:00"}
+    ds = c.get("/backfill/datasets").json()
+    assert [d["dataset"] for d in ds] == ["stock_list", "trade_calendar", "adj_factors", "daily", "daily_status"]
+    assert ds[2] == {"dataset": "adj_factors", "label": "复权因子", "total": 5000, "done": 2000,
+                     "running": 5, "pending": 2995, "failed": 0}
+    src = c.get("/backfill/sources").json()
+    assert src == {"baostock": {"cooldown_until": None, "requests_today": 120, "refusal_count": 0}}
+
+
+def test_backfill_stocks_filters_and_paging(env):
+    c, _, _, _ = _bf_app()
+    r = c.get("/backfill/stocks").json()
+    assert r["total"] == 4 and len(r["items"]) == 4
+    assert r["items"][0] == {"symbol": "000001.SZ", "name": "平安银行", "exchange": "SZ", "board": "主板",
+                             "list_status": "L", "status": "done", "done": 3, "total": 3, "daily_progress": 1.0}
+    assert c.get("/backfill/stocks", params={"status": "failed"}).json()["items"][0]["symbol"] == "600000.SH"
+    assert c.get("/backfill/stocks", params={"board": "科创板"}).json()["total"] == 1
+    assert c.get("/backfill/stocks", params={"keyword": "油"}).json()["items"][0]["symbol"] == "600087.SH"
+    page = c.get("/backfill/stocks", params={"limit": 2, "offset": 2}).json()
+    assert page["total"] == 4 and len(page["items"]) == 2
+    assert c.get("/backfill/stocks", params={"status": "bogus"}).status_code == 422
+    assert c.get("/backfill/stocks", params={"board": "主板", "limit": 0}).status_code == 422
+
+
+def test_backfill_stock_detail_and_failures(env):
+    c, _, _, _ = _bf_app()
+    d = c.get("/backfill/stocks/600000.SH").json()
+    assert d["symbol"] == "600000.SH" and d["status"] == "failed" and d["daily_progress"] == 0.5
+    assert d["units"][1] == {"dataset": "daily", "state": "failed", "attempts": 1,
+                             "error": "网络错误", "next_try_at": "2026-12-14 13:00:00"}
+    assert c.get("/backfill/stocks/000999.SZ").status_code == 404
+    f = c.get("/backfill/failures").json()
+    assert f["total"] == 2 and f["items"][0]["key"] == "600000.SH"
+    assert f["items"][0]["state"] == "failed" and f["items"][0]["attempts"] == 1
+    assert c.get("/backfill/failures", params={"limit": 1, "offset": 1}).json()["total"] == 2
+    assert c.get("/backfill/failures", params={"limit": 300}).status_code == 422
+
+
+def test_backfill_pause_resume_retry(env):
+    c, bf, _, _ = _bf_app()
+    r = c.post("/backfill/pause").json()
+    assert r["state"] == "running" and bf.pauses == 1
+    r = c.post("/backfill/resume").json()
+    assert bf.resumes == 1
+    r = c.post("/backfill/retry").json()
+    assert r == {"retried": 3} and bf.retry_calls == [(None, None)]
+    assert c.post("/backfill/retry", params={"dataset": "daily", "key": "600000.SH"}).json() == {"retried": 3}
+    assert bf.retry_calls[-1] == ("daily", "600000.SH")
+
+
+def test_backfill_disabled_returns_404(env):
+    db = Database(":memory:")
+    src = FakeSource(stocks=list(STOCKS))
+    adapter = Adapter(db, Settings(retries=0, request_interval=0), sources=src, now=lambda: CLOCK)
+    app = create_app(adapter, backfill=None)
+    c = TestClient(app)
+    try:
+        assert c.get("/backfill/status").status_code == 404
+        assert c.get("/backfill/stocks").status_code == 404
+        assert c.post("/backfill/pause").status_code == 404
+        assert c.get("/bars/daily", params={
+            "symbol": SYM, "start": "2024-01-01", "end": "2024-01-31"
+        }).status_code == 200  # 其它接口不受影响
+    finally:
+        adapter.close()
+        db.close()
