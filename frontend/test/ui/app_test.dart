@@ -17,6 +17,7 @@ final _now = DateTime(2026, 12, 12, 20);
 const _stocks = [
   {'symbol': '600000.SH', 'name': '浦发银行'},
   {'symbol': '000001.SZ', 'name': '平安银行'},
+  {'symbol': '601988.SH', 'name': '中国银行'},
 ];
 
 String _dateOf(int i) => DateTime.utc(
@@ -408,6 +409,30 @@ void main() {
       await _submit(tester);
       expect(f.requests.any((u) => u.path == '/stocks/sh.600000'), isTrue);
       expect(f.requests.any((u) => u.path == '/bars/daily'), isTrue);
+    });
+
+    testWidgets('输入中文名后立刻回车:按名称搜索并打开,不当代码提交', (tester) async {
+      final f = Fixture(_ok);
+      await _pump(tester, f);
+      await tester.enterText(find.byKey(const Key('searchField')), '中国银行');
+      f.requests.clear();
+      // 不等防抖,直接回车(复现候选未到就提交)
+      await _submit(tester);
+      expect(
+        f.requests.any((u) => u.path == '/stocks/%E4%B8%AD%E5%9B%BD%E9%93%B6%E8%A1%8C'),
+        isFalse,
+        reason: '中文名不能当 /stocks/{symbol} 提交',
+      );
+      expect(
+        f.requests.any((u) => u.path == '/stocks/中国银行'),
+        isFalse,
+      );
+      expect(
+        f.searches.any((u) => u.queryParameters['keyword'] == '中国银行'),
+        isTrue,
+      );
+      expect(f.requests.any((u) => u.path == '/stocks/601988.SH'), isTrue);
+      expect(_title(tester), '中国银行 601988.SH');
     });
 
     testWidgets('点击候选切换股票后再次回车,不会把「名称 代码」当成代码提交', (tester) async {

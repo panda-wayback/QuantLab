@@ -44,6 +44,8 @@ class _SearchBoxState extends State<SearchBox> {
   List<Stock>? _results; // null:没有候选面板
   int _highlight = 0;
   bool _userEdited = false; // 文字是否是用户输入(而非选中候选/外部切换时程序设置)的
+  bool _searching = false;
+  bool _submitting = false; // 回车后正在按名称补搜,失焦时不要关掉
 
   @override
   void initState() {
@@ -74,7 +76,7 @@ class _SearchBoxState extends State<SearchBox> {
         baseOffset: 0,
         extentOffset: _controller.text.length,
       );
-    } else {
+    } else if (!_submitting) {
       _close();
     }
   }
@@ -82,9 +84,14 @@ class _SearchBoxState extends State<SearchBox> {
   void _close() {
     _token++;
     _timer?.cancel();
+    _searching = false;
     if (_results != null) setState(() => _results = null);
     if (_overlay.isShowing) _overlay.hide();
   }
+
+  /// 仅含 ASCII 字母数字与点 → 当作股票代码;含中文等则按名称搜索。
+  bool _looksLikeCode(String text) =>
+      RegExp(r'^[A-Za-z0-9.]+$').hasMatch(text.trim());
 
   void _onChanged(String text) {
     _userEdited = true;
@@ -95,20 +102,28 @@ class _SearchBoxState extends State<SearchBox> {
       _close();
       return;
     }
-    _timer = Timer(debounce, () async {
-      try {
-        final found = await widget.search(keyword);
-        if (!mounted || token != _token) return;
-        setState(() {
-          _results = found;
-          _highlight = 0;
-        });
-        if (!_overlay.isShowing) _overlay.show();
-      } catch (_) {
-        if (!mounted || token != _token) return;
-        _close();
-      }
+    setState(() {
+      _searching = true;
+      _results = _results; // 保留旧候选直到新结果到达,避免闪「无匹配」
     });
+    if (!_overlay.isShowing) _overlay.show();
+    _timer = Timer(debounce, () => _runSearch(keyword, token));
+  }
+
+  Future<void> _runSearch(String keyword, int token) async {
+    try {
+      final found = await widget.search(keyword);
+      if (!mounted || token != _token) return;
+      setState(() {
+        _results = found;
+        _highlight = 0;
+        _searching = false;
+      });
+      if (!_overlay.isShowing) _overlay.show();
+    } catch (_) {
+      if (!mounted || token != _token) return;
+      _close();
+    }
   }
 
   void _select(Stock stock) {
@@ -119,7 +134,7 @@ class _SearchBoxState extends State<SearchBox> {
     widget.onSelected(stock);
   }
 
-  void _submit() {
+  Future<void> _submit() async {
     final results = _results;
     if (results != null && results.isNotEmpty) {
       _select(results[_highlight.clamp(0, results.length - 1)]);
@@ -134,6 +149,37 @@ class _SearchBoxState extends State<SearchBox> {
     }
     final text = _controller.text.trim();
     if (text.isEmpty) return;
+
+    // 中文名等:必须先搜索再打开,绝不把名称当成 /stocks/{symbol}。
+    // 候选未到就回车(库忙搜索慢)时也走这条。
+    if (!_looksLikeCode(text)) {
+      _timer?.cancel();
+      final token = ++_token;
+      _submitting = true;
+      setState(() => _searching = true);
+      if (!_overlay.isShowing) _overlay.show();
+      try {
+        final found = await widget.search(text);
+        if (!mounted || token != _token) return;
+        if (found.isEmpty) {
+          setState(() {
+            _results = const [];
+            _highlight = 0;
+            _searching = false;
+          });
+          return;
+        }
+        _select(found.first);
+      } catch (_) {
+        if (!mounted || token != _token) return;
+        setState(() => _searching = false);
+        _close();
+      } finally {
+        _submitting = false;
+      }
+      return;
+    }
+
     _close();
     _focus.unfocus();
     widget.onSubmitCode(text);
@@ -187,21 +233,30 @@ class _SearchBoxState extends State<SearchBox> {
                 ),
               ],
             ),
-            child: results.isEmpty
+            child: _searching && results.isEmpty
                 ? const Padding(
                     padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                     child: Text(
-                      '无匹配股票',
+                      '搜索中…',
+                      key: Key('searchLoading'),
                       style: TextStyle(color: AppColors.textSecondary),
                     ),
                   )
-                : Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (var i = 0; i < results.length; i++)
-                        _item(results[i], i == _highlight),
-                    ],
-                  ),
+                : results.isEmpty
+                    ? const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                        child: Text(
+                          '无匹配股票',
+                          style: TextStyle(color: AppColors.textSecondary),
+                        ),
+                      )
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (var i = 0; i < results.length; i++)
+                            _item(results[i], i == _highlight),
+                        ],
+                      ),
           ),
         ),
       ),
@@ -260,7 +315,9 @@ class _SearchBoxState extends State<SearchBox> {
               prefixIconConstraints: BoxConstraints(minWidth: 38),
             ),
             onChanged: _onChanged,
-            onSubmitted: (_) => _submit(),
+            onSubmitted: (_) {
+              _submit();
+            },
           ),
         ),
       ),
