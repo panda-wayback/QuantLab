@@ -1,5 +1,5 @@
 name: quantlab.frontend.backfill
-function: 补全状态的唯一入口:定时刷新整体与各数据集进度、股票列表、失败项与数据源状态,提供暂停、继续、重试,并向界面发出状态变化通知。
+function: 补全状态的唯一入口:定时刷新整体与各数据集进度、股票列表、失败项,提供暂停、继续、重试,并向界面发出状态变化通知;数据源观察见任务消费 store。
 modules: []
 input:
   - name: BackfillStore(api, badgeInterval=10秒, pageInterval=3秒)
@@ -13,7 +13,7 @@ input:
     desc: 停止所有定时查询(应用退出时)。
   - name: BackfillStore.openPage() / BackfillStore.closePage()
     type: 无参数
-    desc: 补全页打开或关闭;打开期间按 pageInterval 刷新整体状态、各数据集进度、当前标签页的内容与数据源状态,打开时立即刷新一次;关闭后回到只查整体状态。
+    desc: 补全页打开或关闭;打开期间按 pageInterval 刷新整体状态、各数据集进度、当前标签页内容,打开时立即刷新一次;关闭后回到只查整体状态。不刷新数据源状态(已迁到任务消费)。
   - name: BackfillStore.setTab(tab)
     type: "tab: stocks|failures"
     desc: 切换标签页并立即加载该标签页内容。
@@ -46,7 +46,7 @@ contract:
   - 后端返回 404(补全未启用)时视为「补全未启用」状态,停止轮询并给出说明,不当作连接失败。
   - 过滤条件变化或翻页时,较早请求的结果在较新请求返回之后到达则被忽略。
   - 控制命令(暂停、继续、重试)失败时不改变已有状态,设置 error,不自动重试。
-  - 只在补全页打开时才查询股票列表、失败项、各数据集与数据源;应用启动后徽标只用整体状态,请求量很小。
+  - 只在补全页打开时才查询股票列表、失败项、各数据集;应用启动后徽标只用整体状态,请求量很小。
 depends:
   - frontend/lib/api
   - ext:flutter

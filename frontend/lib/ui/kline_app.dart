@@ -6,17 +6,25 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/api.dart';
 import '../backfill/backfill_store.dart';
+import '../backfill/consumption_store.dart';
 import '../chart/chart_math.dart';
+import '../chart/chart_prefs.dart';
+import '../chart/indicators.dart';
 import '../chart/kline_chart.dart';
 import '../models.dart';
+import '../pool/pool_store.dart';
 import '../store/bar_store.dart';
 import '../theme.dart';
 import 'backfill_page.dart';
+import 'chart_settings.dart';
+import 'pool_panel.dart';
 import 'search_box.dart';
 import 'storage.dart';
 import 'widgets.dart';
 
 const defaultSymbol = '600000';
+
+enum AppSection { data, market, backtest, settings }
 
 class KlineApp extends StatelessWidget {
   const KlineApp({
@@ -50,7 +58,7 @@ class KlineApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'QuantLab K 线',
+      title: 'QuantLab',
       debugShowCheckedModeBanner: false,
       theme: buildTheme(),
       home: KlinePage(
@@ -90,7 +98,6 @@ class KlinePage extends StatefulWidget {
 class _KlinePageState extends State<KlinePage> {
   late final http.Client _client = widget.client ?? http.Client();
   late String _baseUrl = widget.prefs.apiBaseUrl;
-  late List<Stock> _recent = widget.prefs.recent;
   late final BarStore _store = BarStore(
     api: KlineApi(_baseUrl, _client),
     now: widget.now,
@@ -102,21 +109,36 @@ class _KlinePageState extends State<KlinePage> {
   late final BackfillStore _backfill = BackfillStore(
     KlineApi(_baseUrl, _client),
   );
+  late final ConsumptionStore _consumption = ConsumptionStore(
+    KlineApi(_baseUrl, _client),
+  );
+  late final PoolStore _pool = PoolStore(widget.prefs.raw);
+  late final ChartPrefs _chartPrefs = ChartPrefs(widget.prefs.raw);
 
-  bool _sidebarOpen = true;
-  bool _keepRecentOrder = false; // 从右侧栏点击切换时,不调整列表顺序
+  AppSection _section = AppSection.market;
+  bool _keepRecentOrder = false; // 从列表点「最近」切换时不调整最近顺序
   int? _hover;
   int _seenGeneration = -1;
   ViewJump? _jump; // 转给图表的跳转请求(由 store 的请求转换而来)
   JumpRequest? _seenJump;
   ({DateTime time, int count})? _viewCenter; // 图当前窗口正中的时间与根数(只记录)
   DateTime? _selected; // 点选的时间,切换周期时作为中心
+  late final TextEditingController _apiController =
+      TextEditingController(text: _baseUrl);
+  String? _settingsError;
+  final List<Stock> _overlayStocks = [];
+  final Map<String, List<Bar>> _overlayBars = {};
+
+  List<Bar> get _chartBars =>
+      mergeBars(_store.bars, _chartPrefs.selectedPeriod.mergeCount);
 
   @override
   void initState() {
     super.initState();
     _store.addListener(_onStore);
     _backfill.addListener(_onBackfill);
+    _pool.addListener(_onPool);
+    _store.period = _chartPrefs.selectedPeriod.fetchPeriod;
     _backfill.start();
     _store.load();
   }
@@ -125,41 +147,125 @@ class _KlinePageState extends State<KlinePage> {
   void dispose() {
     _store.removeListener(_onStore);
     _backfill.removeListener(_onBackfill);
+    _pool.removeListener(_onPool);
     _backfill.stop();
+    _consumption.dispose();
     _store.dispose();
+    _apiController.dispose();
     if (widget.client == null) _client.close();
     super.dispose();
+  }
+
+  void _onPool() {
+    if (mounted) setState(() {});
   }
 
   void _onBackfill() {
     if (mounted) setState(() {});
   }
 
-  /// 打开数据补全页;返回时保持原来的股票与窗口。
-  void _openBackfill() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => BackfillPage(
-          store: _backfill,
-          onBack: () => Navigator.of(context).pop(),
-          onOpenStock: (s) {
-            Navigator.of(context).pop();
-            _open(s.symbol);
-          },
-          onOpenSettings: _openSettings,
-        ),
-      ),
-    );
+  void _go(AppSection s) {
+    if (_section == s) return;
+    final leavingData = _section == AppSection.data && s != AppSection.data;
+    setState(() => _section = s);
+    if (s == AppSection.data) {
+      _consumption.open();
+    } else if (leavingData) {
+      _consumption.close();
+    }
+    if (s == AppSection.settings) {
+      _apiController.text = _baseUrl;
+      _settingsError = null;
+    }
   }
 
   void _onStockLoaded(Stock s) {
-    if (_keepRecentOrder && _recent.any((r) => r.symbol == s.symbol)) {
-      _keepRecentOrder = false;
+    _pool.recordRecent(s, keepOrder: _keepRecentOrder);
+    _keepRecentOrder = false;
+    _refreshOverlays();
+  }
+
+  Future<void> _setOverlays(List<Stock> stocks) async {
+    final next = <Stock>[];
+    for (final s in stocks) {
+      if (s.symbol == _store.stock?.symbol) continue;
+      if (next.any((x) => x.symbol == s.symbol)) continue;
+      next.add(s);
+      if (next.length >= 4) break;
+    }
+    setState(() {
+      _overlayStocks
+        ..clear()
+        ..addAll(next);
+    });
+    await _refreshOverlays();
+  }
+
+  Future<void> _refreshOverlays() async {
+    if (_overlayStocks.isEmpty) {
+      if (_overlayBars.isNotEmpty) {
+        setState(() => _overlayBars.clear());
+      }
       return;
     }
-    _keepRecentOrder = false;
-    _recent = pushRecent(_recent, s);
-    widget.prefs.setRecent(_recent);
+    final bars = _store.bars;
+    if (bars.isEmpty) return;
+    final start = bars.first.time;
+    final end = bars.last.time;
+    final api = _store.api;
+    final merge = _chartPrefs.selectedPeriod.mergeCount;
+    final loaded = <String, List<Bar>>{};
+    for (final s in _overlayStocks) {
+      try {
+        final page = await api.fetchBars(
+          symbol: s.symbol,
+          period: _store.period,
+          adjust: _store.adjust,
+          start: start,
+          end: end,
+          fetch: 'none',
+        );
+        loaded[s.symbol] = mergeBars(page.bars, merge);
+      } catch (_) {
+        loaded[s.symbol] = const [];
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _overlayBars
+        ..clear()
+        ..addAll(loaded);
+    });
+  }
+
+  void _applyPeriodSpec(PeriodSpec spec, {bool reload = true}) {
+    final prevFetch = _store.period;
+    _chartPrefs.selectPeriod(spec.id);
+    _store.period = spec.fetchPeriod;
+    if (!reload) {
+      setState(() {});
+      return;
+    }
+    if (spec.fetchPeriod == prevFetch && mounted) {
+      setState(() {});
+      _refreshOverlays();
+      return;
+    }
+    final view = _selected != null && _viewCenter != null
+        ? (time: _selected!, count: _viewCenter!.count)
+        : _viewCenter;
+    final keep = _hasChart;
+    final p = spec.fetchPeriod;
+    _store.load(
+      center: keep && view != null
+          ? (
+              time: p.isMinute
+                  ? view.time
+                  : DateTime(view.time.year, view.time.month, view.time.day),
+              count: view.count,
+            )
+          : null,
+    );
   }
 
   /// store 变化时同步界面自己持有的状态:换了数据则清掉悬停与选中,有新的跳转请求则转给图表。
@@ -196,15 +302,23 @@ class _KlinePageState extends State<KlinePage> {
     _store.jumpToYear(year);
   }
 
-  Future<void> _openSettings() async {
-    final saved = await showDialog<String>(
-      context: context,
-      builder: (_) => _SettingsDialog(initial: _baseUrl),
-    );
-    if (saved == null || !mounted) return;
-    await widget.prefs.setApiBaseUrl(saved);
-    setState(() => _baseUrl = normalizeBaseUrl(saved));
-    _store.api = KlineApi(_baseUrl, _client);
+  void _openSettings() => _go(AppSection.settings);
+
+  Future<void> _saveSettings() async {
+    final url = normalizeBaseUrl(_apiController.text);
+    if (url.isEmpty) {
+      setState(() => _settingsError = 'API 地址不能为空');
+      return;
+    }
+    await widget.prefs.setApiBaseUrl(url);
+    final api = KlineApi(url, _client);
+    setState(() {
+      _baseUrl = url;
+      _settingsError = null;
+      _store.api = api;
+      _backfill.api = api;
+      _consumption.api = api;
+    });
     _store.load();
   }
 
@@ -236,35 +350,31 @@ class _KlinePageState extends State<KlinePage> {
               onSubmitCode: _open,
             ),
           ),
-          Segmented<Period>(
-            values: Period.values,
-            selected: _store.period,
-            labelOf: (p) => p.label,
-            onChanged: (p) {
-              if (p == _store.period) return;
-              // 有点选的时间以它为中心,没有就用当前窗口正中的时间
-              final view = _selected != null && _viewCenter != null
-                  ? (time: _selected!, count: _viewCenter!.count)
-                  : _viewCenter;
-              final keep = _hasChart;
-              _store.period = p;
-              // 换周期时以当前窗口正中的时间为中心,不回到最右端
-              _store.load(
-                center: keep && view != null
-                    ? (
-                        time: p.isMinute
-                            ? view.time
-                            : DateTime(
-                                view.time.year,
-                                view.time.month,
-                                view.time.day,
-                              ),
-                        count: view.count,
-                      )
-                    : null,
-              );
-            },
-          ),
+          ...[
+            for (final p in _chartPrefs.visiblePeriods)
+              ChoiceChip(
+                key: Key('period-${p.id}'),
+                label: Text(p.label),
+                selected: p.id == _chartPrefs.selectedPeriodId,
+                onSelected: (_) {
+                  if (p.id == _chartPrefs.selectedPeriodId) return;
+                  _applyPeriodSpec(p);
+                },
+              ),
+            IconButton(
+              key: const Key('periodSettings'),
+              tooltip: '周期管理',
+              onPressed: () => openPeriodManager(
+                context,
+                _chartPrefs,
+                onChanged: () {
+                  final selected = _chartPrefs.selectedPeriod;
+                  _applyPeriodSpec(selected);
+                },
+              ),
+              icon: const Icon(Icons.settings_outlined, size: 18),
+            ),
+          ],
           Segmented<Adjust>(
             values: Adjust.values,
             selected: _store.adjust,
@@ -281,81 +391,119 @@ class _KlinePageState extends State<KlinePage> {
             icon: const Icon(Icons.event_outlined, size: 18),
             label: const Text('跳转'),
           ),
-          _backfillButton(),
-          IconButton(
-            key: const Key('settingsButton'),
-            tooltip: '设置',
-            onPressed: _openSettings,
-            icon: const Icon(
-              Icons.settings_outlined,
-              color: AppColors.textSecondary,
+          TextButton.icon(
+            key: const Key('overlayButton'),
+            onPressed: _hasChart ? _openOverlayPicker : null,
+            icon: const Icon(Icons.stacked_line_chart, size: 18),
+            label: Text(
+              _overlayStocks.isEmpty ? '叠加' : '叠加(${_overlayStocks.length})',
             ),
+          ),
+          TextButton.icon(
+            key: const Key('indicatorButton'),
+            onPressed: () => openIndicatorManager(
+              context,
+              _chartPrefs,
+              onChanged: () {
+                if (mounted) setState(() {});
+              },
+            ),
+            icon: const Icon(Icons.show_chart, size: 18),
+            label: const Text('指标'),
           ),
         ],
       ),
     );
   }
 
-  /// 工具栏「数据」入口,右侧带补全状态徽标。
-  Widget _backfillButton() {
-    final st = _backfill.state.status;
-    final String badge;
-    final bool active;
-    if (_backfill.state.disconnected) {
-      badge = '✕';
-      active = false;
-    } else if (st == null) {
-      badge = '';
-      active = false;
-    } else if (st.failed > 0) {
-      badge = '⚠';
-      active = true;
-    } else if (st.state == 'paused') {
-      badge = '⏸';
-      active = true;
-    } else if (st.state == 'done') {
-      badge = '✓';
-      active = true;
-    } else {
-      badge = st.total > 0 ? '${(st.done / st.total * 100).round()}%' : '';
-      active = st.total > 0;
-    }
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        key: const Key('backfillButton'),
-        onTap: _openBackfill,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-          decoration: BoxDecoration(
-            color: AppColors.panelRaised,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Row(
+  Future<void> _openOverlayPicker() async {
+    final ctrl = TextEditingController();
+    final picked = await showDialog<Stock>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('叠加品种'),
+        content: SizedBox(
+          width: 360,
+          child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.inventory_2_outlined, size: 17),
-              const SizedBox(width: 6),
-              const Text('数据', style: TextStyle(fontSize: 13)),
-              if (active) ...[
-                const SizedBox(width: 6),
-                Text(
-                  badge,
-                  key: const Key('backfillBadge'),
-                  style: numberStyle(size: 12, weight: FontWeight.w600),
+              if (_overlayStocks.isNotEmpty) ...[
+                for (var i = 0; i < _overlayStocks.length; i++)
+                  ListTile(
+                    dense: true,
+                    title: Text(
+                      '${_overlayStocks[i].name} ${_overlayStocks[i].symbol}',
+                    ),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.close, size: 16),
+                      onPressed: () {
+                        setState(() {
+                          _overlayStocks.removeAt(i);
+                          _overlayBars.removeWhere(
+                            (k, _) => !_overlayStocks.any((s) => s.symbol == k),
+                          );
+                        });
+                        Navigator.pop(ctx);
+                        _refreshOverlays();
+                      },
+                    ),
+                  ),
+                TextButton(
+                  onPressed: () {
+                    setState(() {
+                      _overlayStocks.clear();
+                      _overlayBars.clear();
+                    });
+                    Navigator.pop(ctx);
+                  },
+                  child: const Text('全部清除'),
                 ),
+                const Divider(),
               ],
+              TextField(
+                controller: ctrl,
+                decoration: const InputDecoration(hintText: '代码或名称,回车搜索添加'),
+                onSubmitted: (q) async {
+                  final list = await _store.searchStocks(q);
+                  if (!ctx.mounted) return;
+                  if (list.isEmpty) return;
+                  Navigator.pop(ctx, list.first);
+                },
+              ),
             ],
           ),
         ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
       ),
     );
+    if (picked != null) {
+      await _setOverlays([..._overlayStocks, picked]);
+    }
+  }
+
+  /// 左侧「数据」旁徽标。
+  (String badge, bool show) _backfillBadge() {
+    final st = _backfill.state.status;
+    if (_backfill.state.disconnected) return ('✕', true);
+    if (st == null) return ('', false);
+    if (st.failed > 0) return ('⚠', true);
+    if (st.state == 'paused') return ('⏸', true);
+    if (st.state == 'done') return ('✓', true);
+    if (st.total > 0) {
+      return ('${(st.done / st.total * 100).round()}%', true);
+    }
+    return ('', false);
   }
 
   Widget _infoRow() {
     final stock = _store.stock;
-    final bars = _store.bars;
-    final shown = _hasChart
+    final bars = _chartBars;
+    final shown = _hasChart && bars.isNotEmpty
         ? (_hover != null && _hover! < bars.length ? _hover! : bars.length - 1)
         : null;
     final spans = <InlineSpan>[];
@@ -379,8 +527,9 @@ class _KlinePageState extends State<KlinePage> {
         ],
       );
       String p(double v) => v.toStringAsFixed(2);
+      final minute = _chartPrefs.selectedPeriod.isMinute;
       spans.addAll([
-        item('', formatBarTime(b.time, minute: _store.period.isMinute)),
+        item('', formatBarTime(b.time, minute: minute)),
         item('开', p(b.open)),
         item('高', p(b.high)),
         item('低', p(b.low)),
@@ -388,6 +537,11 @@ class _KlinePageState extends State<KlinePage> {
         item('涨跌幅', formatChange(pct), color),
         item('量', formatVolume(b.volume)),
       ]);
+      for (final n in _chartPrefs.maPeriods) {
+        final series = sma(bars, n);
+        final v = series[shown];
+        if (v != null) spans.add(item('MA$n', p(v)));
+      }
     }
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
@@ -530,8 +684,9 @@ class _KlinePageState extends State<KlinePage> {
         Padding(
           padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
           child: KlineChart(
-            bars: _store.bars,
-            minute: _store.period.isMinute,
+            key: ValueKey(_chartPrefs.selectedPeriodId),
+            bars: _chartBars,
+            minute: _chartPrefs.selectedPeriod.isMinute,
             hoverIndex: _hover,
             generation: _store.generation,
             jump: _jump,
@@ -547,6 +702,18 @@ class _KlinePageState extends State<KlinePage> {
                 _store.extend(older: false, urgent: urgent),
             newerFailed: _store.newerFailed,
             pendingNewer: newer != null,
+            maPeriods: _chartPrefs.maPeriods,
+            subCharts: [
+              for (final s in _chartPrefs.subCharts) s.type,
+            ],
+            overlays: [
+              for (var i = 0; i < _overlayStocks.length; i++)
+                OverlaySeries(
+                  label: _overlayStocks[i].name,
+                  bars: _overlayBars[_overlayStocks[i].symbol] ?? const [],
+                  color: overlayColors[i % overlayColors.length],
+                ),
+            ],
             onHover: (i) {
               if (i != _hover) setState(() => _hover = i);
             },
@@ -661,61 +828,109 @@ class _KlinePageState extends State<KlinePage> {
     );
   }
 
-  Widget _recentPanel() {
-    if (!_sidebarOpen) {
-      return Panel(
-        child: SizedBox(
-          width: 40,
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: IconButton(
-              key: const Key('sidebarToggle'),
-              tooltip: '展开最近查看',
-              onPressed: () => setState(() => _sidebarOpen = true),
-              icon: const Icon(
-                Icons.chevron_left,
-                color: AppColors.textSecondary,
-              ),
+  Widget _navRail() {
+    final (badge, showBadge) = _backfillBadge();
+    Widget item({
+      required AppSection section,
+      required Key key,
+      required IconData icon,
+      required String label,
+      String? badgeText,
+      Key? badgeKey,
+    }) {
+      final on = _section == section;
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: key,
+          onTap: () => _go(section),
+          child: Container(
+            width: double.infinity,
+            margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            decoration: BoxDecoration(
+              color: on ? AppColors.accent.withValues(alpha: 0.16) : null,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Column(
+              children: [
+                Icon(
+                  icon,
+                  size: 20,
+                  color: on ? AppColors.accent : AppColors.textSecondary,
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: on ? FontWeight.w600 : FontWeight.w400,
+                    color: on ? AppColors.accent : AppColors.textSecondary,
+                  ),
+                ),
+                if (badgeText != null && badgeText.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    badgeText,
+                    key: badgeKey,
+                    style: numberStyle(
+                      size: 11,
+                      weight: FontWeight.w600,
+                      color: on ? AppColors.accent : AppColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
         ),
       );
     }
+
     return Panel(
+      padding: const EdgeInsets.symmetric(vertical: 10),
       child: SizedBox(
-        width: 200,
+        width: 80,
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 6, 4, 0),
-              child: Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      '最近查看',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: AppColors.textSecondary,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    key: const Key('sidebarToggle'),
-                    tooltip: '收起',
-                    onPressed: () => setState(() => _sidebarOpen = false),
-                    icon: const Icon(
-                      Icons.chevron_right,
-                      color: AppColors.textSecondary,
-                    ),
-                  ),
-                ],
+            const Padding(
+              padding: EdgeInsets.only(bottom: 10),
+              child: Text(
+                'QuantLab',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.textSecondary,
+                  letterSpacing: 0.2,
+                ),
               ),
             ),
-            Expanded(
-              child: ListView(
-                children: [for (final s in _recent) _recentItem(s)],
-              ),
+            item(
+              section: AppSection.data,
+              key: const Key('navData'),
+              icon: Icons.inventory_2_outlined,
+              label: '数据',
+              badgeText: showBadge ? badge : null,
+              badgeKey: const Key('backfillBadge'),
+            ),
+            item(
+              section: AppSection.market,
+              key: const Key('navMarket'),
+              icon: Icons.show_chart,
+              label: '行情',
+            ),
+            item(
+              section: AppSection.backtest,
+              key: const Key('navBacktest'),
+              icon: Icons.science_outlined,
+              label: '回测',
+            ),
+            const Spacer(),
+            item(
+              section: AppSection.settings,
+              key: const Key('navSettings'),
+              icon: Icons.settings_outlined,
+              label: '设置',
             ),
           ],
         ),
@@ -723,40 +938,159 @@ class _KlinePageState extends State<KlinePage> {
     );
   }
 
-  Widget _recentItem(Stock s) {
-    final active = _store.stock?.symbol == s.symbol;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => _open(s.symbol, keepRecentOrder: true),
-        child: Container(
-          margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: active ? AppColors.accent.withValues(alpha: 0.16) : null,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                s.name,
-                style: TextStyle(
-                  fontSize: 14,
-                  color: active ? AppColors.accent : AppColors.text,
+  Widget _marketBody() {
+    return Column(
+      children: [
+        _toolbar(),
+        if (_overlayStocks.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Wrap(
+              spacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text(
+                  '叠加',
+                  style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
                 ),
+                for (var i = 0; i < _overlayStocks.length; i++)
+                  Text(
+                    _overlayStocks[i].name,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: overlayColors[i % overlayColors.length],
+                    ),
+                  ),
+                TextButton(
+                  key: const Key('clearOverlays'),
+                  onPressed: () => setState(() {
+                    _overlayStocks.clear();
+                    _overlayBars.clear();
+                  }),
+                  child: const Text('清除'),
+                ),
+              ],
+            ),
+          ),
+        const SizedBox(height: 10),
+        Expanded(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              PoolPanel(
+                store: _pool,
+                currentSymbol: _store.stock?.symbol,
+                onOpenStock: (s) =>
+                    _open(s.symbol, keepRecentOrder: true),
+                onOverlay: _setOverlays,
               ),
-              const SizedBox(height: 2),
-              Text(
-                s.symbol,
-                style: numberStyle(color: AppColors.textSecondary),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Panel(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _infoRow(),
+                      Expanded(child: _chartArea()),
+                    ],
+                  ),
+                ),
               ),
             ],
           ),
         ),
+      ],
+    );
+  }
+
+  Widget _backtestBody() {
+    return Panel(
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.science_outlined,
+              size: 40,
+              color: AppColors.textSecondary,
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              '策略回测即将接入',
+              key: Key('backtestPlaceholder'),
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              '用于验证量化模型;数据补全完成后使用',
+              style: TextStyle(fontSize: 13, color: AppColors.textSecondary),
+            ),
+          ],
+        ),
       ),
     );
+  }
+
+  Widget _settingsBody() {
+    return Panel(
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  '设置',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  key: const Key('settingsApiField'),
+                  controller: _apiController,
+                  decoration: InputDecoration(
+                    labelText: 'API 地址',
+                    hintText: defaultBaseUrl,
+                    errorText: _settingsError,
+                  ),
+                  onSubmitted: (_) => _saveSettings(),
+                ),
+                const SizedBox(height: 16),
+                FilledButton(
+                  key: const Key('settingsSave'),
+                  onPressed: _saveSettings,
+                  child: const Text('保存'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sectionBody() {
+    switch (_section) {
+      case AppSection.data:
+        return BackfillPage(
+          store: _backfill,
+          consumption: _consumption,
+          onOpenStock: (s) {
+            _open(s.symbol);
+            _go(AppSection.market);
+          },
+          onOpenSettings: _openSettings,
+        );
+      case AppSection.market:
+        return _marketBody();
+      case AppSection.backtest:
+        return _backtestBody();
+      case AppSection.settings:
+        return _settingsBody();
+    }
   }
 
   @override
@@ -765,30 +1099,12 @@ class _KlinePageState extends State<KlinePage> {
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(10),
-          child: Column(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _toolbar(),
-              const SizedBox(height: 10),
-              Expanded(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: Panel(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            _infoRow(),
-                            Expanded(child: _chartArea()),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    _recentPanel(),
-                  ],
-                ),
-              ),
+              _navRail(),
+              const SizedBox(width: 10),
+              Expanded(child: _sectionBody()),
             ],
           ),
         ),
@@ -825,61 +1141,3 @@ class _YearDialog extends StatelessWidget {
   }
 }
 
-class _SettingsDialog extends StatefulWidget {
-  const _SettingsDialog({required this.initial});
-
-  final String initial;
-
-  @override
-  State<_SettingsDialog> createState() => _SettingsDialogState();
-}
-
-class _SettingsDialogState extends State<_SettingsDialog> {
-  late final TextEditingController _controller = TextEditingController(
-    text: widget.initial,
-  );
-  String? _error;
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _save() {
-    final url = normalizeBaseUrl(_controller.text);
-    if (url.isEmpty) {
-      setState(() => _error = 'API 地址不能为空');
-      return;
-    }
-    Navigator.of(context).pop(url);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('设置'),
-      content: SizedBox(
-        width: 380,
-        child: TextField(
-          key: const Key('settingsApiField'),
-          controller: _controller,
-          autofocus: true,
-          decoration: InputDecoration(
-            labelText: 'API 地址',
-            hintText: defaultBaseUrl,
-            errorText: _error,
-          ),
-          onSubmitted: (_) => _save(),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(onPressed: _save, child: const Text('保存')),
-      ],
-    );
-  }
-}

@@ -18,6 +18,9 @@ class AppPrefs {
 
   final SharedPreferences _prefs;
 
+  /// 给 pool 等其它本机存储用。
+  SharedPreferences get raw => _prefs;
+
   static const _apiKey = 'apiBaseUrl';
   static const _recentKey = 'recentStocks';
 

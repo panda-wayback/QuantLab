@@ -44,13 +44,14 @@ List<String> timeTickLines(DateTime t, {required bool minute}) {
   return formatBarTime(t, minute: minute).split(' ');
 }
 
-/// 图表布局:把价格、成交量和位置映射到屏幕坐标。
+/// 图表布局:把价格、附图区映射到屏幕坐标。
 class ChartLayout {
   ChartLayout({
     required this.width,
     required this.height,
     required this.bars,
     this.minute = false,
+    this.subPanelCount = 1,
   }) {
     var lo = double.infinity;
     var hi = -double.infinity;
@@ -76,11 +77,14 @@ class ChartLayout {
   static const top = 8.0;
   static const bottomDaily = 24.0;
   static const bottomMinute = 38.0;
-  static const gap = 8.0;
+  static const gap = 6.0;
 
   /// 分钟 K 的时间刻度多一行。
   final bool minute;
   double get bottom => minute ? bottomMinute : bottomDaily;
+
+  /// 附图行数;0 表示主图占满。
+  final int subPanelCount;
 
   final double width;
   final double height;
@@ -95,13 +99,43 @@ class ChartLayout {
 
   double get plotWidth => plotWidthOf(width);
   double get plotHeight =>
-      (height - top - bottom - gap).clamp(2.0, double.infinity);
-  double get priceHeight => plotHeight * 0.72;
-  double get volumeHeight => plotHeight - priceHeight;
+      (height - top - bottom).clamp(2.0, double.infinity);
+
+  double get _priceFrac {
+    if (subPanelCount <= 0) return 1.0;
+    if (subPanelCount == 1) return 0.72;
+    if (subPanelCount == 2) return 0.58;
+    return 0.50;
+  }
+
+  double get priceHeight =>
+      (plotHeight * _priceFrac).clamp(40.0, plotHeight);
   double get priceTop => top;
   double get priceBottom => top + priceHeight;
-  double get volumeTop => priceBottom + gap;
-  double get volumeBottom => volumeTop + volumeHeight;
+
+  double get _subsTop => priceBottom + (subPanelCount > 0 ? gap : 0);
+  double get _subsHeight =>
+      (plotHeight - priceHeight - (subPanelCount > 0 ? gap : 0))
+          .clamp(0.0, plotHeight);
+
+  double get volumeTop => subPanelTop(0);
+  double get volumeBottom => subPanelBottom(0);
+
+  double subPanelTop(int index) {
+    if (subPanelCount <= 0) return priceBottom;
+    final h = _subsHeight / subPanelCount;
+    return _subsTop + index * h;
+  }
+
+  double subPanelBottom(int index) {
+    if (subPanelCount <= 0) return priceBottom;
+    final h = _subsHeight / subPanelCount;
+    return _subsTop + (index + 1) * h - (index < subPanelCount - 1 ? gap : 0);
+  }
+
+  /// 兼容旧名:第一附图区高度相关。
+  double get volumeHeight =>
+      (volumeBottom - volumeTop).clamp(1.0, plotHeight);
 
   /// 每根 K 线占用的宽度。
   double get slot => bars.isEmpty ? 0 : plotWidth / bars.length;
@@ -117,6 +151,13 @@ class ChartLayout {
 
   double volumeY(double volume) =>
       volumeBottom - volume / maxVolume * volumeHeight;
+
+  double subY(int panel, double value, double minV, double maxV) {
+    final top = subPanelTop(panel);
+    final bot = subPanelBottom(panel);
+    final span = (maxV - minV).abs() < 1e-12 ? 1.0 : (maxV - minV);
+    return top + (maxV - value) / span * (bot - top);
+  }
 
   /// 横坐标对应的最近一根 K 线;在绘图区之外返回 null。
   int? indexAt(double dx) {

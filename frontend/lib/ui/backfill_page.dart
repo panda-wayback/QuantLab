@@ -1,15 +1,22 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../api/api.dart';
 import '../backfill/backfill_store.dart';
+import '../backfill/consumption_store.dart';
 import '../models.dart';
 import '../theme.dart';
+import 'consumption_page.dart';
 import 'widgets.dart';
 
-/// 数据补全页:整体进度、各数据集、股票列表/失败项、数据源状态,暂停/继续/重试。
+enum _DataHubTab { backfill, consumption }
+
+/// 数据区:数据补全 + 任务消费两个 Tab。
 class BackfillPage extends StatefulWidget {
   const BackfillPage({
     super.key,
     required this.store,
+    this.consumption,
+    this.api,
     this.onBack,
     this.onOpenStock,
     this.onOpenSettings,
@@ -17,10 +24,16 @@ class BackfillPage extends StatefulWidget {
 
   final BackfillStore store;
 
-  /// 点「← 返回」回到 K 线页。
+  /// 由壳层长驻持有;为空时本页自建(测试用)。
+  final ConsumptionStore? consumption;
+
+  /// 任务消费页用;为空时从 [store.api] 取。
+  final KlineApi? api;
+
+  /// 兼容旧入口;壳导航下为 null,不显示「返回」。
   final VoidCallback? onBack;
 
-  /// 点击股票列表某行:返回 K 线页并切换到该股票。
+  /// 点击股票列表某行:切到行情并打开该股票。
   final void Function(StockProgress s)? onOpenStock;
 
   /// 连不上后端时「去设置」。
@@ -33,18 +46,37 @@ class BackfillPage extends StatefulWidget {
 class _BackfillPageState extends State<BackfillPage> {
   String? _hoverSymbol;
   StockDetail? _hoverDetail;
+  _DataHubTab _hub = _DataHubTab.backfill;
+  ConsumptionStore? _consumption;
+
+  bool _ownsConsumption = false;
 
   @override
   void initState() {
     super.initState();
     widget.store.addListener(_onStore);
     widget.store.openPage();
+    final injected = widget.consumption;
+    if (injected != null) {
+      _consumption = injected..addListener(_onStore)..open();
+    } else {
+      _ownsConsumption = true;
+      _consumption = ConsumptionStore(widget.api ?? widget.store.api)
+        ..addListener(_onStore)
+        ..open();
+    }
   }
 
   @override
   void dispose() {
     widget.store.removeListener(_onStore);
     widget.store.closePage();
+    _consumption?.removeListener(_onStore);
+    if (_ownsConsumption) {
+      _consumption?.dispose();
+    } else {
+      _consumption?.close();
+    }
     super.dispose();
   }
 
@@ -107,27 +139,56 @@ class _BackfillPageState extends State<BackfillPage> {
   }
 
   Widget _header() {
+    Widget hubTab(_DataHubTab t, String label, Key key) {
+      final on = _hub == t;
+      return TextButton(
+        key: key,
+        onPressed: () {
+          if (_hub == t) return;
+          setState(() => _hub = t);
+          if (t == _DataHubTab.backfill) {
+            widget.store.openPage();
+          } else {
+            widget.store.closePage();
+          }
+        },
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 17,
+            fontWeight: on ? FontWeight.w700 : FontWeight.w400,
+            color: on ? AppColors.text : AppColors.textSecondary,
+          ),
+        ),
+      );
+    }
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
       child: Row(
         children: [
-          TextButton.icon(
-            key: const Key('backToKline'),
-            onPressed: widget.onBack,
-            icon: const Icon(Icons.arrow_back, size: 18),
-            label: const Text('返回 K 线'),
-          ),
-          const SizedBox(width: 8),
-          const Text(
-            '数据补全',
-            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
-          ),
+          if (widget.onBack != null) ...[
+            TextButton.icon(
+              key: const Key('backToKline'),
+              onPressed: widget.onBack,
+              icon: const Icon(Icons.arrow_back, size: 18),
+              label: const Text('返回 K 线'),
+            ),
+            const SizedBox(width: 8),
+          ],
+          hubTab(_DataHubTab.backfill, '数据补全', const Key('hubTabBackfill')),
+          hubTab(_DataHubTab.consumption, '下载监视', const Key('hubTabConsumption')),
         ],
       ),
     );
   }
 
   Widget _body(BackfillState s) {
+    if (_hub == _DataHubTab.consumption) {
+      final cs = _consumption;
+      if (cs == null) return const SizedBox.shrink();
+      return ConsumptionPanel(store: cs, onOpenSettings: widget.onOpenSettings);
+    }
     // 连不上后端或补全未启用:整页提示
     if (s.status == null && s.datasets.isEmpty && s.error != null) {
       if (_notEnabled(s)) {
@@ -166,8 +227,6 @@ class _BackfillPageState extends State<BackfillPage> {
             ],
           ),
         ),
-        const SizedBox(height: 10),
-        _sources(s),
       ],
     );
   }
@@ -839,48 +898,6 @@ class _BackfillPageState extends State<BackfillPage> {
     );
     if (tooltip == null) return row;
     return Tooltip(message: tooltip, child: row);
-  }
-
-  // ---- 数据源状态栏 ----
-
-  Widget _sources(BackfillState s) {
-    final sources = s.sources;
-    return Panel(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      child: Wrap(
-        spacing: 16,
-        runSpacing: 4,
-        children: [
-          const Text(
-            '数据源:',
-            style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
-          ),
-          for (final e in sources.entries) _sourceItem(e.key, e.value),
-          if (sources.isEmpty)
-            const Text(
-              '暂无数据源信息',
-              style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _sourceItem(String name, SourceStatus st) {
-    final cooling = st.cooldownUntil;
-    if (cooling != null) {
-      final secs = cooling.difference(DateTime.now()).inSeconds;
-      return Text(
-        '$name 冷却中(约 ${_eta(secs)} 后恢复)',
-        key: Key('source_$name'),
-        style: const TextStyle(fontSize: 12, color: AppColors.up),
-      );
-    }
-    return Text(
-      '$name 正常',
-      key: Key('source_$name'),
-      style: const TextStyle(fontSize: 12, color: AppColors.down),
-    );
   }
 
   // ---- 整页提示 ----

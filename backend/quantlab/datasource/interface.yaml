@@ -65,7 +65,7 @@ output:
     desc: 数据与提供它的源名字。取数失败抛 SourceError,其 retry_after 属性在「所有候选源都因冷却或请求预算用完而没有被访问」时为最早可再试的时间(北京时间),否则为 None。
   - name: DataSources.status
     type: "dict[str, dict]"
-    desc: "源名字 → {cooldown_until: datetime|None(仍在冷却期内才有值), requests_today: int(今天已向该源发出的请求数,含重试), refusal_count: int(30 天内被拒绝的累计次数)}。"
+    desc: "源名字 → {cooldown_until: datetime|None(仍在冷却期内才有值), requests_today: int(今天已向该源发出的请求数,含重试), refusal_count: int(30 天内被拒绝的累计次数), budget_remaining: int|None(配置了 per_day 时为剩余次数,否则 None)}。"
 contract:
   - 选源:对一次 fetch,先找出能力声明覆盖本次请求的插件,再按 settings.priority[dataset] 的顺序依次尝试;传入 plugins 时顺序为传入顺序。覆盖的判断:数据集相同;minute_bars 的 freq 在 freqs 内(freqs 为 None 不限);since 不为 None 时请求的 end 不早于 since;recent_days 不为 None 时请求的 start 不早于「今天往前 recent_days 天」。
   - 换源:某个源取数失败(重试用尽)或处于冷却期,换优先级里的下一个能覆盖的源;全部失败或没有能覆盖的源才抛 SourceError,信息逐个写明各源名字与失败原因;换源时记录 WARNING 日志(含源名字与原因)。

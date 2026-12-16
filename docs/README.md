@@ -2,6 +2,7 @@
 
 - [项目进度](progress.md):现在做到哪一步、已知问题、下一步候选;新对话先读这一页。
 - [项目架构图](architecture.md):前端、后端的划分与调用关系。
+- [界面设计索引](../design/README.md):线框与交互(不在 docs 正文画 UI)。
 
 ## server
 
@@ -15,5 +16,6 @@
 
 ## client
 
-- [数据补全进度](client/backfill-progress/README.md)(线框待确认):看后台补全的整体进度、各数据集进度、股票列表与失败项,可暂停、继续、重试。
-- [K 线图展示](client/kline-chart/README.md):在 Flutter 应用里输入股票代码,查看 K 线图与成交量,可切换周期和复权方式。
+- [数据补全进度](client/backfill-progress/README.md):补全规划进度与控制;[线框](../design/backfill-progress.md)已确认,待改实现。
+- [任务消费](client/task-consumption/README.md):观察队列与数据源消费者;[线框](../design/task-consumption.md)已确认,待实现。
+- [K 线图展示](client/kline-chart/README.md):输入股票代码查看 K 线;[线框](../design/kline-chart.md)已确认并已实现。

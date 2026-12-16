@@ -379,11 +379,13 @@ class SourceStatus {
     this.cooldownUntil,
     this.requestsToday = 0,
     this.refusalCount = 0,
+    this.budgetRemaining,
   });
 
   final DateTime? cooldownUntil;
   final int requestsToday;
   final int refusalCount;
+  final int? budgetRemaining;
 
   factory SourceStatus.fromJson(Map<String, dynamic> json) {
     final c = json['cooldown_until'];
@@ -391,6 +393,178 @@ class SourceStatus {
       cooldownUntil: c is String ? DateTime.parse(c.replaceFirst(' ', 'T')) : null,
       requestsToday: (json['requests_today'] as num?)?.toInt() ?? 0,
       refusalCount: (json['refusal_count'] as num?)?.toInt() ?? 0,
+      budgetRemaining: (json['budget_remaining'] as num?)?.toInt(),
+    );
+  }
+}
+
+/// 任务队列摘要(消费观察)。
+class SyncQueueSummary {
+  const SyncQueueSummary({
+    this.queuedUser = 0,
+    this.queuedBackfill = 0,
+    this.running = 0,
+    this.doneToday = 0,
+    this.failedToday = 0,
+  });
+
+  final int queuedUser;
+  final int queuedBackfill;
+  final int running;
+  final int doneToday;
+  final int failedToday;
+
+  factory SyncQueueSummary.fromJson(Map<String, dynamic> json) => SyncQueueSummary(
+    queuedUser: (json['queued_user'] as num?)?.toInt() ?? 0,
+    queuedBackfill: (json['queued_backfill'] as num?)?.toInt() ?? 0,
+    running: (json['running'] as num?)?.toInt() ?? 0,
+    doneToday: (json['done_today'] as num?)?.toInt() ?? 0,
+    failedToday: (json['failed_today'] as num?)?.toInt() ?? 0,
+  );
+}
+
+/// 一条消费活动(在途 / 最近完成 / 消费失败)。
+class SyncActivityItem {
+  const SyncActivityItem({
+    this.id,
+    this.source,
+    required this.priority,
+    required this.dataset,
+    required this.symbol,
+    this.start,
+    this.end,
+    required this.state,
+    this.error,
+    this.elapsedSeconds,
+    this.at,
+  });
+
+  final int? id;
+  final String? source;
+  final String priority;
+  final String dataset;
+  final String symbol;
+  final String? start;
+  final String? end;
+  final String state;
+  final String? error;
+  final double? elapsedSeconds;
+  final DateTime? at;
+
+  factory SyncActivityItem.fromJson(Map<String, dynamic> json) {
+    final at = json['at'];
+    return SyncActivityItem(
+      id: (json['id'] as num?)?.toInt(),
+      source: json['source'] as String?,
+      priority: json['priority'] as String? ?? '',
+      dataset: json['dataset'] as String? ?? '',
+      symbol: json['symbol'] as String? ?? '',
+      start: json['start'] as String?,
+      end: json['end'] as String?,
+      state: json['state'] as String? ?? '',
+      error: json['error'] as String?,
+      elapsedSeconds: (json['elapsed_seconds'] as num?)?.toDouble(),
+      at: at is String ? DateTime.parse(at.replaceFirst(' ', 'T')) : null,
+    );
+  }
+}
+
+/// 一个数据源消费者卡片。
+class SyncConsumer {
+  const SyncConsumer({
+    required this.state,
+    this.cooldownUntil,
+    this.requestsToday = 0,
+    this.budgetRemaining,
+    this.claimable = 0,
+    this.current,
+  });
+
+  final String state; // normal | cooling | unavailable
+  final DateTime? cooldownUntil;
+  final int requestsToday;
+  final int? budgetRemaining;
+  final int claimable;
+  final SyncActivityItem? current;
+
+  factory SyncConsumer.fromJson(Map<String, dynamic> json) {
+    final c = json['cooldown_until'];
+    final cur = json['current'];
+    return SyncConsumer(
+      state: json['state'] as String? ?? 'normal',
+      cooldownUntil: c is String ? DateTime.parse(c.replaceFirst(' ', 'T')) : null,
+      requestsToday: (json['requests_today'] as num?)?.toInt() ?? 0,
+      budgetRemaining: (json['budget_remaining'] as num?)?.toInt(),
+      claimable: (json['claimable'] as num?)?.toInt() ?? 0,
+      current: cur is Map<String, dynamic> ? SyncActivityItem.fromJson(cur) : null,
+    );
+  }
+}
+
+/// 活动列表一页。
+class SyncActivityPage {
+  const SyncActivityPage({this.total = 0, this.items = const []});
+
+  final int total;
+  final List<SyncActivityItem> items;
+
+  factory SyncActivityPage.fromJson(Map<String, dynamic> json) => SyncActivityPage(
+    total: (json['total'] as num?)?.toInt() ?? 0,
+    items: [
+      for (final e in (json['items'] as List? ?? const []))
+        SyncActivityItem.fromJson(e as Map<String, dynamic>),
+    ],
+  );
+}
+
+/// 下载监视整页快照(`GET /sync/view`)。
+class SyncViewSnapshot {
+  const SyncViewSnapshot({
+    this.queue = const SyncQueueSummary(),
+    this.workers = const {},
+    this.queued = const [],
+    this.queuedTotal = 0,
+    this.running = const [],
+    this.recent = const [],
+    this.failed = const [],
+  });
+
+  final SyncQueueSummary queue;
+  final Map<String, SyncConsumer> workers;
+  final List<SyncActivityItem> queued;
+  final int queuedTotal;
+  final List<SyncActivityItem> running;
+  final List<SyncActivityItem> recent;
+  final List<SyncActivityItem> failed;
+
+  factory SyncViewSnapshot.fromJson(Map<String, dynamic> json) {
+    final workersRaw = json['workers'];
+    return SyncViewSnapshot(
+      queue: SyncQueueSummary.fromJson(
+        (json['queue'] as Map<String, dynamic>?) ?? const {},
+      ),
+      workers: {
+        if (workersRaw is Map)
+          for (final e in workersRaw.entries)
+            e.key as String: SyncConsumer.fromJson(e.value as Map<String, dynamic>),
+      },
+      queued: [
+        for (final e in (json['queued'] as List? ?? const []))
+          SyncActivityItem.fromJson(e as Map<String, dynamic>),
+      ],
+      queuedTotal: (json['queued_total'] as num?)?.toInt() ?? 0,
+      running: [
+        for (final e in (json['running'] as List? ?? const []))
+          SyncActivityItem.fromJson(e as Map<String, dynamic>),
+      ],
+      recent: [
+        for (final e in (json['recent'] as List? ?? const []))
+          SyncActivityItem.fromJson(e as Map<String, dynamic>),
+      ],
+      failed: [
+        for (final e in (json['failed'] as List? ?? const []))
+          SyncActivityItem.fromJson(e as Map<String, dynamic>),
+      ],
     );
   }
 }

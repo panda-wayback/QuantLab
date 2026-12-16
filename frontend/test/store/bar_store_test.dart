@@ -154,7 +154,7 @@ void main() {
     expect(s.status, LoadStatus.downloading);
     expect(s.bars, isEmpty);
     expect(s.downloadOf(DownloadKind.initial)!.task.id, 7);
-    expect(loaded, isEmpty, reason: '没有数据不记入最近查看');
+    expect(loaded, ['600000.SH'], reason: '一打开就记入最近,不等有 K 线');
 
     // 下载了 1/3:本地已有一部分
     b.localOnly = (DateTime(2026, 6, 1), DateTime(2026, 12, 12));
@@ -164,7 +164,7 @@ void main() {
     expect(partial, greaterThan(0));
     expect(s.downloads, isNotEmpty);
     expect(s.jump, isNull, reason: '默认打开没有跳转请求');
-    expect(loaded, ['600000.SH']);
+    expect(loaded, ['600000.SH'], reason: '只记一次');
 
     // 下载完成
     b.localOnly = null;

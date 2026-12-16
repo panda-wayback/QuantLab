@@ -17,6 +17,18 @@ input:
   - name: SyncService.source_status()
     type: 无参数
     desc: 各数据源当前状态,同 quantlab.datasource.DataSources.status()。
+  - name: SyncService.queue_summary()
+    type: 无参数
+    desc: 队列摘要(消费观察用):各优先级排队数、在途数、今日完成/失败数。
+  - name: SyncService.consumers()
+    type: 无参数
+    desc: 各已启用数据源消费者状态(含当前任务、可领约数、预算剩余);claimable 为队头抽样外推的近似值,不全量扫队。
+  - name: SyncService.activity(kind, limit=50)
+    type: "kind: 'running'|'recent'|'failed';limit: int(1~200)"
+    desc: 在途任务 / 最近完成 / 消费失败(单次领取失败环缓);limit 默认 50。
+  - name: SyncService.view(limit=50)
+    type: "limit: int(1~200)"
+    desc: 下载监视整页快照:队列摘要、各源 workers、排队/在途/最近完成/失败列表;只读观察快照,不抢工作锁。
   - name: SyncService.wait(task_id, timeout=None)
     type: "task_id: int;timeout: float|None(秒)"
     desc: 阻塞到任务结束;任务失败时抛出当初的错误,被取消时抛 TaskCancelledError。
@@ -42,6 +54,18 @@ output:
   - name: SyncService.set_backfill_paused / SyncService.source_status
     type: "None / dict[str, dict]"
     desc: set_backfill_paused 无返回值;source_status 为 源名字 → 状态(格式同 DataSources.status)。
+  - name: SyncService.queue_summary
+    type: "{queued_user: int, queued_backfill: int, running: int, done_today: int, failed_today: int}"
+    desc: 排队与在途为当前快照;今日计数按北京时间自然日、进程内累计,跨日或重启归零。
+  - name: SyncService.consumers
+    type: "dict[str, ConsumerInfo];ConsumerInfo = {state: normal|cooling|unavailable, cooldown_until: datetime|None, requests_today: int, budget_remaining: int|None, claimable: int, current: ActivityItem|None}"
+    desc: 键为已启用源名字;current 为空闲/冷却时为 None;budget_remaining 在源未配置 per_day 时为 None。
+  - name: SyncService.activity
+    type: "list[ActivityItem];ActivityItem = {id: int|None, source: str|None, priority: user|backfill, dataset: str, symbol: str, start: date|None, end: date|None, state: str, error: str|None, elapsed_seconds: float|None, at: datetime|None}"
+    desc: running 按开始时间;recent 为最近 done(倒序);failed 为消费失败环缓(倒序,含中间换源失败);id 在纯尝试失败且无任务 id 时可为 None。
+  - name: SyncService.view
+    type: "{queue: 同 queue_summary;workers: 同 consumers;queued: list[ActivityItem];queued_total: int;running/recent/failed: list[ActivityItem]}"
+    desc: 各列表按 limit 截断;queued_total 为真实排队总数(可大于 len(queued));queued 顺序与领任务一致(用户最近优先、补全 FIFO);queued 项 source 为 None。
   - name: SyncService.wait
     type: "TaskInfo"
     desc: 任务结束时的状态。
@@ -66,7 +90,9 @@ contract:
   - 一个任务如果有多个源都能做,由优先级最高且空闲的那个源领:其它能做的源即使空闲也不抢;只有优先级更高的源忙时,后面空闲的源才会领。消费者只领自己能力覆盖的任务,任务的执行与进度按该源自己的能力分段。
   - 源取数失败(SourceError):把这个源记入该任务的排除名单,任务放回队列,等另一个能做的源空闲时领走;同一源不会因同一任务被重复访问;排除到没有源能做时任务 failed 并记录最后一次失败原因。任务换源后从缺口重新算剩余段数。
   - 数据源的限速、重试、冷却、请求预算由 quantlab.datasource 负责;消费者只负责按任务取数、写库、记进度。
-  - 让路:backfill 任务每取完一小段,若有 user 任务在排队,该任务回到 backfill 排队的最前面(状态 queued,done 保留),等 user 任务都做完再继续;正在进行的单次请求不中断。暂停补全时同样在取完当前小段后回到排队状态,直到恢复。
+  - 让路:backfill 任务每取完一小段(大段上限约 500 天,有 user 在等时改用小段),若有 user 任务在排队,该任务回到 backfill 排队的最前面(状态 queued,done 保留),等 user 任务都做完再继续;领到补全任务时若已有 user 在等则立即让路;正在进行的单次请求不中断。暂停补全时同样在取完当前小段后回到排队状态,直到恢复。
+  - 用户提交的区间落在同一股票、同一数据集的未结束任务覆盖范围内时,升为 user 并复用该任务,不另开一条干等。
+  - 选源:冷却中的源视为未空闲,备用源可领走用户任务。
   - 补全任务的取数顺序:backfill 的区间任务从最近的小段开始,依次取到最早的小段;user 任务保持按时间从早到晚。
   - 补全的 daily 任务不刷新复权因子(复权因子由 adj_factors 的快照任务负责);user 任务仍按原规则刷新。
   - 快照任务:一次取数后整体写入并记录快照;trade_calendar、stock_list 整体替换;adj_factors 按 key 替换该股票的因子(规则同上,因子整体来自同一个源)。
@@ -77,6 +103,7 @@ contract:
   - 排除完所有能做的源后仍取数失败 → 任务进入 failed 并记录最后一次失败原因(SourceError 的信息含「已暂停请求,约 HH:MM 后再试」等);不自动重试。失败来自 SourceError 且其 retry_after 不为 None 时,TaskInfo.retry_after 取该值。
   - 取消:排队中的任务立即变为 cancelled;进行中的任务取完当前小段即停,变为 cancelled。
   - 已结束的任务保留供查询,每种优先级至多保留最近 200 个。多线程调用安全。
+  - 消费可见性(订阅模型):干活的线程把队列/在途/最近完成/失败发布成只读快照;queue_summary / consumers / activity / view 只读快照、不抢工作锁、不访问取数网络;consumers 的源冷却/预算在锁外合并;claimable 为排队总数近似值;activity(kind=failed) 来自失败环缓快照,重启丢失可接受;与补全规划的最终失败列表无关。
 depends:
   - backend/quantlab/datasource
   - backend/quantlab/config
@@ -107,3 +134,7 @@ tests:
   - 补全排队时被用户提交同一区间 → 升为 user 优先级,只下载一次。
   - list(priority) → 按优先级过滤;大量 backfill 任务结束后 → user 任务的保留不受影响。
   - source_status → 与 DataSources.status 一致。
+  - queue_summary → 排队/在途计数正确;任务 done/failed 后今日计数递增,跨日归零。
+  - consumers → 含各启用源;进行中任务出现在对应源的 current;冷却源 state 为 cooling;claimable 随排队变化。
+  - activity(running/recent/failed) → 字段齐全;源取数失败换源时 failed 环缓增加一条;limit 截断。
+  - view → 含 queue/workers/queued/running/recent/failed;排队任务出现在 queued 且 source 为 None;完成后出现在 recent。

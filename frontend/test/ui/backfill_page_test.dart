@@ -82,6 +82,111 @@ class BackfillFixture {
     }
     if (path == '/backfill/sources') return _json(_sources);
     if (path == '/backfill/retry') return _json({'retried': 1});
+    if (path == '/sync/view') {
+      return _json({
+        'queue': {
+          'queued_user': 1,
+          'queued_backfill': 10,
+          'running': 1,
+          'done_today': 3,
+          'failed_today': 0,
+        },
+        'workers': {
+          'baostock': {
+            'state': 'normal',
+            'cooldown_until': null,
+            'requests_today': 10,
+            'budget_remaining': 100,
+            'claimable': 5,
+            'current': {
+              'id': 1,
+              'source': 'baostock',
+              'priority': 'backfill',
+              'dataset': 'daily',
+              'symbol': '600966.SH',
+              'start': '2004-06-08',
+              'end': '2024-01-01',
+              'state': 'running',
+              'error': null,
+              'elapsed_seconds': 39,
+              'at': '2026-12-16 14:00:00',
+            },
+          },
+        },
+        'queued': [
+          {
+            'id': 2,
+            'source': null,
+            'priority': 'user',
+            'dataset': 'daily',
+            'symbol': '600036.SH',
+            'start': '2024-01-01',
+            'end': '2024-06-01',
+            'state': 'queued',
+            'error': null,
+            'elapsed_seconds': null,
+            'at': null,
+          },
+        ],
+        'queued_total': 11,
+        'running': [
+          {
+            'id': 1,
+            'source': 'baostock',
+            'priority': 'backfill',
+            'dataset': 'daily',
+            'symbol': '600966.SH',
+            'start': '2004-06-08',
+            'end': '2024-01-01',
+            'state': 'running',
+            'error': null,
+            'elapsed_seconds': 39,
+            'at': '2026-12-16 14:00:00',
+          },
+        ],
+        'recent': [
+          {
+            'id': 3,
+            'source': 'baostock',
+            'priority': 'backfill',
+            'dataset': 'daily',
+            'symbol': '600900.SH',
+            'start': '2020-01-01',
+            'end': '2024-01-01',
+            'state': 'done',
+            'error': null,
+            'elapsed_seconds': 12,
+            'at': '2026-12-16 14:01:00',
+          },
+        ],
+        'failed': [],
+      });
+    }
+    // 兼容旧路径(若仍有调用)
+    if (path == '/sync/queue') {
+      return _json({
+        'queued_user': 1,
+        'queued_backfill': 10,
+        'running': 1,
+        'done_today': 3,
+        'failed_today': 0,
+      });
+    }
+    if (path == '/sync/consumers') {
+      return _json({
+        'baostock': {
+          'state': 'normal',
+          'cooldown_until': null,
+          'requests_today': 10,
+          'budget_remaining': 100,
+          'claimable': 5,
+          'current': null,
+        },
+      });
+    }
+    if (path == '/sync/activity') {
+      return _json({'total': 0, 'items': []});
+    }
     // K 线接口
     if (path == '/stocks') return _json([]);
     if (path.startsWith('/stocks/')) {
@@ -124,7 +229,7 @@ Future<void> _pump(
 }
 
 Future<void> _openBackfill(WidgetTester tester) async {
-  await tester.tap(find.byKey(const Key('backfillButton')));
+  await tester.tap(find.byKey(const Key('navData')));
   await tester.pumpAndSettle();
 }
 
@@ -145,12 +250,13 @@ void main() {
     expect(badge.data, '⚠');
   });
 
-  testWidgets('补全页:整体进度、各数据集、股票列表、数据源状态', (tester) async {
+  testWidgets('补全页:整体进度、各数据集、股票列表(无底栏数据源)', (tester) async {
     final f = BackfillFixture(failed: 3);
     await _pump(tester, f);
     await _openBackfill(tester);
-    expect(find.text('数据补全'), findsOneWidget);
-    expect(find.byKey(const Key('backToKline')), findsOneWidget);
+    expect(find.byKey(const Key('hubTabBackfill')), findsOneWidget);
+    expect(find.byKey(const Key('hubTabConsumption')), findsOneWidget);
+    expect(find.byKey(const Key('backToKline')), findsNothing);
     // 整体进度
     expect(find.text('状态:补全中'), findsOneWidget);
     expect(find.textContaining('预计还需'), findsOneWidget);
@@ -165,9 +271,66 @@ void main() {
     expect(find.text('✓ 已补完'), findsWidgets);
     expect(find.text('⏳ 补全中'), findsOneWidget);
     expect(find.text('✕ 失败'), findsOneWidget);
-    // 数据源状态
-    expect(find.text('baostock 正常'), findsOneWidget);
-    expect(find.textContaining('akshare 冷却中'), findsOneWidget);
+    // 数据源已迁到下载监视 Tab
+    expect(find.text('baostock 正常'), findsNothing);
+  });
+
+  testWidgets('下载监视 Tab:总览立刻有指标格与可点入口,不转圈', (tester) async {
+    final f = BackfillFixture();
+    await _pump(tester, f);
+    await _openBackfill(tester);
+    await tester.tap(find.byKey(const Key('hubTabConsumption')));
+    await tester.pump(); // 一帧即可,不必等下一轮轮询
+    expect(find.byKey(const Key('consumptionLoading')), findsNothing);
+    expect(find.text('下载监视'), findsWidgets);
+    expect(find.text('快捷入口'), findsNothing);
+    expect(find.byKey(const Key('consumptionQueue')), findsOneWidget);
+    expect(find.text('排队'), findsOneWidget);
+    expect(find.text('进行中'), findsOneWidget);
+    expect(find.byKey(const Key('consumer-baostock')), findsOneWidget);
+    expect(find.text('查看该源执行'), findsOneWidget);
+    expect(find.byKey(const Key('monitorLinkTaskList')), findsOneWidget);
+    expect(find.byKey(const Key('monitorLinkRecent')), findsOneWidget);
+    expect(find.textContaining('排队 ·'), findsOneWidget);
+  });
+
+  testWidgets('下载监视:总任务列表=排队+进行中;最近完成独立;单源最近执行', (tester) async {
+    final f = BackfillFixture();
+    await _pump(tester, f);
+    await _openBackfill(tester);
+    await tester.tap(find.byKey(const Key('hubTabConsumption')));
+    await tester.pump();
+
+    // 总任务列表
+    await tester.tap(find.byKey(const Key('monitorLinkTaskList')));
+    await tester.pump();
+    expect(find.text('总任务列表'), findsOneWidget);
+    expect(find.textContaining('正在执行'), findsOneWidget);
+    expect(find.textContaining('排队中'), findsOneWidget);
+    expect(find.byKey(const Key('consumptionTaskList')), findsOneWidget);
+    expect(find.byKey(const Key('consumptionQueuedList')), findsOneWidget);
+    expect(find.text('600966.SH'), findsOneWidget);
+    expect(find.text('600036.SH'), findsOneWidget);
+    expect(find.textContaining('还有 10 条'), findsOneWidget);
+
+    // 回总览 → 最近完成
+    await tester.tap(find.byKey(const Key('monitorBack')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('monitorLinkRecent')));
+    await tester.pump();
+    expect(find.text('最近完成'), findsOneWidget);
+    expect(find.byKey(const Key('consumptionRecentList')), findsOneWidget);
+    expect(find.text('600900.SH'), findsOneWidget);
+
+    // 回总览 → 单源
+    await tester.tap(find.byKey(const Key('monitorBack')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('consumer-baostock')));
+    await tester.pump();
+    expect(find.textContaining('工作源 · baostock'), findsOneWidget);
+    expect(find.byKey(const Key('consumptionSourceCurrent')), findsOneWidget);
+    expect(find.byKey(const Key('consumptionSourceRecent')), findsOneWidget);
+    expect(find.text('最近执行'), findsOneWidget);
   });
 
   testWidgets('暂停变继续并调用对应接口', (tester) async {
@@ -214,13 +377,12 @@ void main() {
     );
   });
 
-  testWidgets('点击股票某行返回 K 线页并切换到该股票', (tester) async {
+  testWidgets('点击股票某行切到行情并打开该股票', (tester) async {
     final f = BackfillFixture();
     await _pump(tester, f);
     await _openBackfill(tester);
     await tester.tap(find.byKey(const Key('row_600036.SH')));
     await tester.pumpAndSettle();
-    // 回到 K 线页并切换到招商银行
     expect(find.text('数据补全'), findsNothing);
     expect(
       tester.widget<Text>(find.byKey(const Key('title'))).data,
@@ -228,7 +390,7 @@ void main() {
     );
   });
 
-  testWidgets('「← 返回」回到 K 线页且股票不变', (tester) async {
+  testWidgets('点「行情」回到行情且股票不变', (tester) async {
     final f = BackfillFixture();
     await _pump(tester, f);
     expect(
@@ -236,7 +398,7 @@ void main() {
       '浦发银行 600000.SH',
     );
     await _openBackfill(tester);
-    await tester.tap(find.byKey(const Key('backToKline')));
+    await tester.tap(find.byKey(const Key('navMarket')));
     await tester.pumpAndSettle();
     expect(find.text('数据补全'), findsNothing);
     expect(
@@ -320,7 +482,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('backfillButton')));
+    await tester.tap(find.byKey(const Key('navData')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('backfillDisconnected')), findsOneWidget);
     expect(find.text('重试'), findsOneWidget);

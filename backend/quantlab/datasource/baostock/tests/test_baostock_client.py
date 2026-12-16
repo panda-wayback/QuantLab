@@ -411,9 +411,9 @@ def test_plugin_declares_capabilities_and_limits():
     assert caps["minute_bars"].freqs == (5,)
     assert caps["minute_bars"].since == date(2020, 1, 2) and caps["minute_bars"].max_bars == 250
     lim = src.limits
-    assert (lim.request_interval, lim.request_jitter, lim.retries, lim.retry_wait) == (2.0, 1.0, 2, 5.0)
+    assert (lim.request_interval, lim.request_jitter, lim.retries, lim.retry_wait) == (1.5, 0.5, 2, 5.0)
     assert (lim.cooldown_minutes, lim.max_cooldown_minutes) == (720, 4320)
-    assert (lim.per_minute, lim.per_day) == (30, 2000)
+    assert (lim.per_minute, lim.per_day) == (40, 45000)
     assert src.min_login_interval == 300 and src.idle_logout == 900
     with pytest.raises(ValueError):
         src.fetch("news")

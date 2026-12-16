@@ -13,7 +13,7 @@ input:
     desc: 无需释放的资源,可重复调用。
   - name: TencentSource.capabilities / limits
     type: "list[Capability] / Limits"
-    desc: 能力声明:daily_bars(全部历史;用户查看的小段单次 ≤ 250 条,后台补全的大段单次 ≤ 10000 条)。节制:间隔 2 秒加 0~1 秒随机抖动、重试 2 次、重试等待 5 秒、每分钟 30 次、每天 1000 次;首次被拒绝冷却 60 分钟,反复被拒绝加倍,最长 720 分钟。
+    desc: 能力声明:daily_bars(全部历史;用户查看的小段单次 ≤ 250 条,后台补全的大段单次 ≤ 10000 条)。节制:间隔 3 秒加 0~1 秒随机抖动、重试 2 次、重试等待 5 秒、每分钟 20 次、每天 15000 次(与 akshare 对齐;上游无公开日额度);首次被拒绝冷却 60 分钟,反复被拒绝加倍,最长 720 分钟。
 output:
   - name: TencentSource.fetch
     type: pandas.DataFrame

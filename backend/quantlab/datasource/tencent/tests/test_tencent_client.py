@@ -66,8 +66,8 @@ def test_capabilities_and_limits():
     assert [(c.dataset, c.max_bars, c.since) for c in src.capabilities] == [("daily_bars", 250, None)]
     assert src.capabilities[0].span_days() == 350
     lim = src.limits
-    assert (lim.request_interval, lim.request_jitter, lim.retries, lim.retry_wait) == (2.0, 1.0, 2, 5.0)
-    assert (lim.cooldown_minutes, lim.max_cooldown_minutes, lim.per_minute, lim.per_day) == (60, 720, 30, 1000)
+    assert (lim.request_interval, lim.request_jitter, lim.retries, lim.retry_wait) == (3.0, 1.0, 2, 5.0)
+    assert (lim.cooldown_minutes, lim.max_cooldown_minutes, lim.per_minute, lim.per_day) == (60, 720, 20, 15000)
 
 
 def test_create_and_close_need_no_sdk(monkeypatch):

@@ -128,7 +128,36 @@ def _dataset_json(d) -> dict:
     }
 
 
-def create_app(adapter: Adapter, backfill: BackfillService | None = None) -> FastAPI:
+def _activity_json(item: dict) -> dict:
+    start, end = item.get("start"), item.get("end")
+    return {
+        "id": item.get("id"),
+        "source": item.get("source"),
+        "priority": item.get("priority"),
+        "dataset": item.get("dataset"),
+        "symbol": item.get("symbol"),
+        "start": start.isoformat() if start is not None else None,
+        "end": end.isoformat() if end is not None else None,
+        "state": item.get("state"),
+        "error": item.get("error"),
+        "elapsed_seconds": item.get("elapsed_seconds"),
+        "at": _dt_json(item.get("at")),
+    }
+
+
+def _consumer_json(info: dict) -> dict:
+    current = info.get("current")
+    return {
+        "state": info["state"],
+        "cooldown_until": _dt_json(info.get("cooldown_until")),
+        "requests_today": info.get("requests_today", 0),
+        "budget_remaining": info.get("budget_remaining"),
+        "claimable": info.get("claimable", 0),
+        "current": None if current is None else _activity_json(current),
+    }
+
+
+def create_app(adapter: Adapter, backfill: BackfillService | None = None, sync=None) -> FastAPI:
     app = FastAPI(title="QuantLab", description="A 股 K 线数据查询接口")
 
     def error_handler(status: int):
@@ -208,6 +237,68 @@ def create_app(adapter: Adapter, backfill: BackfillService | None = None) -> Fas
     @app.get("/sync/tasks")
     def list_tasks():
         return [_task_json(t) for t in adapter.list_tasks()]
+
+    @app.get("/sync/queue")
+    def sync_queue():
+        if sync is None:
+            return {
+                "queued_user": 0,
+                "queued_backfill": 0,
+                "running": 0,
+                "done_today": 0,
+                "failed_today": 0,
+            }
+        return sync.queue_summary()
+
+    @app.get("/sync/consumers")
+    def sync_consumers():
+        if sync is None:
+            return {}
+        return {name: _consumer_json(info) for name, info in sync.consumers().items()}
+
+    @app.get("/sync/activity")
+    def sync_activity(
+        kind: Literal["running", "recent", "failed"] = Query(...),
+        limit: int = Query(50, ge=1, le=200),
+    ):
+        if sync is None:
+            return {"total": 0, "items": []}
+        try:
+            items = sync.activity(kind, limit)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
+        return {"total": len(items), "items": [_activity_json(i) for i in items]}
+
+    @app.get("/sync/view")
+    def sync_view(limit: int = Query(50, ge=1, le=200)):
+        if sync is None:
+            return {
+                "queue": {
+                    "queued_user": 0,
+                    "queued_backfill": 0,
+                    "running": 0,
+                    "done_today": 0,
+                    "failed_today": 0,
+                },
+                "workers": {},
+                "queued": [],
+                "queued_total": 0,
+                "running": [],
+                "recent": [],
+                "failed": [],
+            }
+        snap = sync.view(limit)
+        return {
+            "queue": snap["queue"],
+            "workers": {
+                name: _consumer_json(info) for name, info in snap["workers"].items()
+            },
+            "queued": [_activity_json(i) for i in snap["queued"]],
+            "queued_total": snap["queued_total"],
+            "running": [_activity_json(i) for i in snap["running"]],
+            "recent": [_activity_json(i) for i in snap["recent"]],
+            "failed": [_activity_json(i) for i in snap["failed"]],
+        }
 
     @app.get("/sync/tasks/{task_id}")
     def get_task(task_id: int):

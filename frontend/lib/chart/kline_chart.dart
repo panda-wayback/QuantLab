@@ -7,11 +7,40 @@ import 'package:material_ui/material_ui.dart';
 import '../models.dart';
 import '../theme.dart';
 import 'chart_math.dart';
+import 'chart_prefs.dart';
+import 'indicators.dart';
 
 const upColor = AppColors.up; // 红涨
 const downColor = AppColors.down; // 绿跌
 
 Color barColor(Bar bar) => isUp(bar) ? upColor : downColor;
+
+const overlayColors = [
+  Color(0xFFF5A623),
+  Color(0xFFB38BFF),
+  Color(0xFF26C6DA),
+  Color(0xFFFF7A59),
+];
+
+const maColors = [
+  Color(0xFFE6C35C),
+  Color(0xFF5B9BD5),
+  Color(0xFFED7D31),
+  Color(0xFF70AD47),
+];
+
+/// 叠加对比序列:与主图按时间对齐后画折线。
+class OverlaySeries {
+  const OverlaySeries({
+    required this.label,
+    required this.bars,
+    required this.color,
+  });
+
+  final String label;
+  final List<Bar> bars;
+  final Color color;
+}
 
 /// 一次跳转请求:找到第一根不早于 [time] 的 K 线(没有则最后一根)。每次请求新建一个对象。
 /// [centerCount] 为空:把它放在窗口最左端,宽度不变;
@@ -56,7 +85,19 @@ class KlineChart extends StatefulWidget {
     this.onWindow,
     this.selectedTime,
     this.onSelect,
+    this.maPeriods = const [5, 10, 20],
+    this.overlays = const [],
+    this.subCharts = const [SubChartType.volume],
   });
+
+  /// 主图均线周期;空列表表示不画均线。
+  final List<int> maPeriods;
+
+  /// 叠加品种(最多由上层限制 4 路)。
+  final List<OverlaySeries> overlays;
+
+  /// 附图行(从上到下);空则主图占满。
+  final List<SubChartType> subCharts;
 
   /// 被点选的那一根的时间;图上用强调色竖线标出。点击某根时通过 [onSelect] 通知
   /// (点已选中的那一根通知 null)。
@@ -235,6 +276,7 @@ class _KlineChartState extends State<KlineChart> {
           height: constraints.maxHeight,
           bars: widget.bars.sublist(from, to),
           minute: widget.minute,
+          subPanelCount: widget.subCharts.length,
         );
         int? global(int? local) => local == null ? null : from + local;
         final h = widget.hoverIndex;
@@ -301,6 +343,9 @@ class _KlineChartState extends State<KlineChart> {
                   size: Size(constraints.maxWidth, constraints.maxHeight),
                   painter: _KlinePainter(
                     layout: layout,
+                    allBars: widget.bars,
+                    from: from,
+                    to: to,
                     minute: widget.minute,
                     hoverIndex: localHover,
                     selectedIndex: localSelected,
@@ -309,6 +354,9 @@ class _KlineChartState extends State<KlineChart> {
                         widget.pendingNewer && to == widget.bars.length,
                     pointer: _pointer,
                     lastBar: widget.bars.isEmpty ? null : widget.bars.last,
+                    maPeriods: widget.maPeriods,
+                    overlays: widget.overlays,
+                    subCharts: widget.subCharts,
                   ),
                 ),
               ),
@@ -323,6 +371,9 @@ class _KlineChartState extends State<KlineChart> {
 class _KlinePainter extends CustomPainter {
   _KlinePainter({
     required this.layout,
+    required this.allBars,
+    required this.from,
+    required this.to,
     required this.minute,
     required this.hoverIndex,
     required this.selectedIndex,
@@ -330,9 +381,15 @@ class _KlinePainter extends CustomPainter {
     required this.pendingRight,
     required this.pointer,
     required this.lastBar,
+    required this.maPeriods,
+    required this.overlays,
+    required this.subCharts,
   });
 
   final ChartLayout layout;
+  final List<Bar> allBars;
+  final int from;
+  final int to;
   final bool minute;
   final int? hoverIndex;
   final int? selectedIndex;
@@ -340,6 +397,9 @@ class _KlinePainter extends CustomPainter {
   final bool pendingRight;
   final Offset? pointer;
   final Bar? lastBar;
+  final List<int> maPeriods;
+  final List<OverlaySeries> overlays;
+  final List<SubChartType> subCharts;
 
   TextPainter _tp(
     String text, {
@@ -395,12 +455,12 @@ class _KlinePainter extends CustomPainter {
 
   static const _hatchWidth = 36.0;
 
-  void _hatch(Canvas canvas, double x, ChartLayout layout) {
+  void _hatch(Canvas canvas, double x, ChartLayout layout, double bottom) {
     final rect = Rect.fromLTRB(
       x,
       layout.priceTop,
       x + _hatchWidth,
-      layout.volumeBottom,
+      bottom,
     );
     canvas.save();
     canvas.clipRect(rect);
@@ -448,16 +508,21 @@ class _KlinePainter extends CustomPainter {
       canvas.drawLine(Offset(left, y), Offset(plotRight, y), grid);
       _label(canvas, price.toStringAsFixed(2), Offset(plotRight + 8, y));
     }
-    canvas.drawLine(
-      Offset(left, layout.volumeTop),
-      Offset(plotRight, layout.volumeTop),
-      grid,
-    );
-    canvas.drawLine(
-      Offset(left, layout.volumeBottom),
-      Offset(plotRight, layout.volumeBottom),
-      grid,
-    );
+    final chartBottom = subCharts.isEmpty
+        ? layout.priceBottom
+        : layout.subPanelBottom(subCharts.length - 1);
+    for (var p = 0; p < subCharts.length; p++) {
+      canvas.drawLine(
+        Offset(left, layout.subPanelTop(p)),
+        Offset(plotRight, layout.subPanelTop(p)),
+        grid,
+      );
+      canvas.drawLine(
+        Offset(left, layout.subPanelBottom(p)),
+        Offset(plotRight, layout.subPanelBottom(p)),
+        grid,
+      );
+    }
 
     // 时间刻度:平均分布,首尾各一个,日期一行、时间一行
     final ticks = timeTickCount(layout.plotWidth, bars.length);
@@ -468,7 +533,7 @@ class _KlinePainter extends CustomPainter {
         _label(
           canvas,
           lines[row],
-          Offset(layout.xCenter(i), layout.volumeBottom + 14 + row * 14),
+          Offset(layout.xCenter(i), chartBottom + 14 + row * 14),
           centered: true,
           maxRight: size.width - 2,
         );
@@ -476,10 +541,12 @@ class _KlinePainter extends CustomPainter {
     }
 
     // 正在下载的一侧:边缘画斜纹占位
-    if (pendingLeft) _hatch(canvas, left, layout);
-    if (pendingRight) _hatch(canvas, plotRight - _hatchWidth, layout);
+    if (pendingLeft) _hatch(canvas, left, layout, chartBottom);
+    if (pendingRight) {
+      _hatch(canvas, plotRight - _hatchWidth, layout, chartBottom);
+    }
 
-    // 蜡烛与成交量
+    // 蜡烛
     final bodyWidth = (layout.slot * 0.7).clamp(1.0, 24.0);
     for (var i = 0; i < bars.length; i++) {
       final b = bars[i];
@@ -500,16 +567,164 @@ class _KlinePainter extends CustomPainter {
         Rect.fromLTRB(x - bodyWidth / 2, top, x + bodyWidth / 2, bottom),
         paint,
       );
-      final vy = layout.volumeY(b.volume);
-      canvas.drawRect(
-        Rect.fromLTRB(
-          x - bodyWidth / 2,
-          vy,
-          x + bodyWidth / 2,
-          layout.volumeBottom,
-        ),
-        Paint()..color = color.withValues(alpha: 0.55),
-      );
+    }
+
+    // 均线(按全量计算再取窗口)
+    for (var p = 0; p < maPeriods.length; p++) {
+      final series = sma(allBars, maPeriods[p]);
+      final path = Path();
+      var started = false;
+      final paint = Paint()
+        ..color = maColors[p % maColors.length]
+        ..strokeWidth = 1.1
+        ..style = PaintingStyle.stroke
+        ..isAntiAlias = true;
+      for (var i = 0; i < bars.length; i++) {
+        final v = series[from + i];
+        if (v == null) continue;
+        final pt = Offset(layout.xCenter(i), layout.priceY(v));
+        if (!started) {
+          path.moveTo(pt.dx, pt.dy);
+          started = true;
+        } else {
+          path.lineTo(pt.dx, pt.dy);
+        }
+      }
+      if (started) canvas.drawPath(path, paint);
+    }
+
+    // 叠加:按时间对齐,首根收盘对齐到主图首根(同屏可比)
+    for (final ov in overlays) {
+      if (ov.bars.isEmpty || bars.isEmpty) continue;
+      final byTime = <int, double>{};
+      for (final b in ov.bars) {
+        byTime[b.time.millisecondsSinceEpoch] = b.close;
+      }
+      double? baseMain;
+      double? baseOv;
+      final path = Path();
+      var started = false;
+      for (var i = 0; i < bars.length; i++) {
+        final ovClose = byTime[bars[i].time.millisecondsSinceEpoch];
+        if (ovClose == null) continue;
+        baseMain ??= bars[i].close;
+        baseOv ??= ovClose;
+        if (baseOv == 0) continue;
+        final aligned = baseMain * (ovClose / baseOv);
+        final pt = Offset(layout.xCenter(i), layout.priceY(aligned));
+        if (!started) {
+          path.moveTo(pt.dx, pt.dy);
+          started = true;
+        } else {
+          path.lineTo(pt.dx, pt.dy);
+        }
+      }
+      if (started) {
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = ov.color
+            ..strokeWidth = 1.2
+            ..style = PaintingStyle.stroke
+            ..isAntiAlias = true,
+        );
+      }
+    }
+
+    // 多行附图
+    for (var panel = 0; panel < subCharts.length; panel++) {
+      final kind = subCharts[panel];
+      final top = layout.subPanelTop(panel);
+      final bot = layout.subPanelBottom(panel);
+      _label(canvas, kind == SubChartType.volume ? 'VOL' : 'MACD', Offset(left + 2, top + 8));
+      if (kind == SubChartType.volume) {
+        final maxV = layout.maxVolume;
+        for (var i = 0; i < bars.length; i++) {
+          final b = bars[i];
+          final x = layout.xCenter(i);
+          final y = layout.subY(panel, b.volume, 0, maxV);
+          canvas.drawRect(
+            Rect.fromLTRB(x - bodyWidth / 2, y, x + bodyWidth / 2, bot),
+            Paint()..color = barColor(b).withValues(alpha: 0.55),
+          );
+        }
+      } else {
+        final pts = macd(allBars);
+        var lo = 0.0, hi = 0.0;
+        var any = false;
+        for (var i = from; i < to && i < pts.length; i++) {
+          for (final v in [pts[i].hist, pts[i].dif, pts[i].dea]) {
+            if (v == null) continue;
+            if (!any) {
+              lo = hi = v;
+              any = true;
+            } else {
+              if (v < lo) lo = v;
+              if (v > hi) hi = v;
+            }
+          }
+        }
+        if (!any) {
+          lo = -1;
+          hi = 1;
+        }
+        if (lo == hi) {
+          lo -= 1;
+          hi += 1;
+        }
+        for (var i = 0; i < bars.length; i++) {
+          final gi = from + i;
+          if (gi >= pts.length) break;
+          final h = pts[gi].hist;
+          if (h == null) continue;
+          final x = layout.xCenter(i);
+          final y0 = layout.subY(panel, 0, lo, hi);
+          final y1 = layout.subY(panel, h, lo, hi);
+          canvas.drawRect(
+            Rect.fromLTRB(
+              x - bodyWidth / 2,
+              math.min(y0, y1),
+              x + bodyWidth / 2,
+              math.max(y0, y1),
+            ),
+            Paint()
+              ..color = (h >= 0 ? upColor : downColor).withValues(alpha: 0.55),
+          );
+        }
+        Path lineOf(double? Function(MacdPoint p) pick, Color color) {
+          final path = Path();
+          var started = false;
+          for (var i = 0; i < bars.length; i++) {
+            final gi = from + i;
+            if (gi >= pts.length) break;
+            final v = pick(pts[gi]);
+            if (v == null) continue;
+            final pt = Offset(layout.xCenter(i), layout.subY(panel, v, lo, hi));
+            if (!started) {
+              path.moveTo(pt.dx, pt.dy);
+              started = true;
+            } else {
+              path.lineTo(pt.dx, pt.dy);
+            }
+          }
+          return path;
+        }
+
+        canvas.drawPath(
+          lineOf((p) => p.dif, const Color(0xFFE6C35C)),
+          Paint()
+            ..color = const Color(0xFFE6C35C)
+            ..strokeWidth = 1
+            ..style = PaintingStyle.stroke,
+        );
+        canvas.drawPath(
+          lineOf((p) => p.dea, const Color(0xFF5B9BD5)),
+          Paint()
+            ..color = const Color(0xFF5B9BD5)
+            ..strokeWidth = 1
+            ..style = PaintingStyle.stroke,
+        );
+      }
     }
 
     // 最新价:虚线 + 右侧标签(在当前窗口价格范围内才画)
@@ -543,7 +758,7 @@ class _KlinePainter extends CustomPainter {
       final x = layout.xCenter(sel);
       canvas.drawLine(
         Offset(x, layout.priceTop),
-        Offset(x, layout.volumeBottom),
+        Offset(x, chartBottom),
         Paint()
           ..color = AppColors.accent
           ..strokeWidth = 1.2,
@@ -567,7 +782,7 @@ class _KlinePainter extends CustomPainter {
         ..strokeWidth = 1;
       canvas.drawLine(
         Offset(x, layout.priceTop),
-        Offset(x, layout.volumeBottom),
+        Offset(x, chartBottom),
         cross,
       );
       final py = pointer?.dy;
@@ -587,7 +802,7 @@ class _KlinePainter extends CustomPainter {
         canvas,
         formatBarTime(bars[h].time, minute: minute),
         tx,
-        layout.volumeBottom + 14,
+        chartBottom + 14,
         AppColors.tag,
       );
     }

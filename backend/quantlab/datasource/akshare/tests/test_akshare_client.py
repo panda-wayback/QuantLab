@@ -144,8 +144,8 @@ def test_capabilities_and_limits():
     assert len(minute) == 1 and minute[0].freqs == (5,) and minute[0].recent_days == 50
     assert not any(c.dataset == "stock_list" for c in src.capabilities)
     lim = src.limits
-    assert (lim.request_interval, lim.request_jitter, lim.retries, lim.retry_wait) == (2.0, 1.0, 2, 5.0)
-    assert (lim.cooldown_minutes, lim.max_cooldown_minutes, lim.per_minute, lim.per_day) == (60, 720, 30, 1000)
+    assert (lim.request_interval, lim.request_jitter, lim.retries, lim.retry_wait) == (3.0, 1.0, 2, 5.0)
+    assert (lim.cooldown_minutes, lim.max_cooldown_minutes, lim.per_minute, lim.per_day) == (60, 720, 20, 15000)
 
 
 def test_create_and_close_need_no_sdk(monkeypatch):

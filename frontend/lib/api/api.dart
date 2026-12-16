@@ -159,6 +159,36 @@ class KlineApi {
     };
   }
 
+  Future<SyncQueueSummary> fetchSyncQueue() async {
+    final json = await _get('/sync/queue') as Map<String, dynamic>;
+    return SyncQueueSummary.fromJson(json);
+  }
+
+  Future<Map<String, SyncConsumer>> fetchSyncConsumers() async {
+    final json = await _get('/sync/consumers') as Map<String, dynamic>;
+    return {
+      for (final e in json.entries)
+        e.key: SyncConsumer.fromJson(e.value as Map<String, dynamic>),
+    };
+  }
+
+  Future<SyncActivityPage> fetchSyncActivity({
+    required String kind,
+    int limit = 50,
+  }) async {
+    final json = await _get('/sync/activity', {
+      'kind': kind,
+      'limit': '$limit',
+    });
+    return SyncActivityPage.fromJson(json as Map<String, dynamic>);
+  }
+
+  /// 下载监视整页快照(排队/在途/最近完成/失败 + 各源)。
+  Future<SyncViewSnapshot> fetchSyncView({int limit = 50}) async {
+    final json = await _get('/sync/view', {'limit': '$limit'});
+    return SyncViewSnapshot.fromJson(json as Map<String, dynamic>);
+  }
+
   Future<BackfillStatus> pauseBackfill() async {
     final json = await _get('/backfill/pause', null, 'POST');
     return BackfillStatus.fromJson(json as Map<String, dynamic>);

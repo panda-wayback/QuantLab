@@ -37,7 +37,19 @@ input:
     desc: 请求 GET /backfill/failures。
   - name: KlineApi.fetchBackfillSources()
     type: 无参数
-    desc: 请求 GET /backfill/sources。
+    desc: 请求 GET /backfill/sources(兼容保留;补全页不再使用)。
+  - name: KlineApi.fetchSyncQueue()
+    type: 无参数
+    desc: 请求 GET /sync/queue。
+  - name: KlineApi.fetchSyncConsumers()
+    type: 无参数
+    desc: 请求 GET /sync/consumers。
+  - name: KlineApi.fetchSyncActivity(kind, limit=50)
+    type: "kind: running|recent|failed;limit: int"
+    desc: 请求 GET /sync/activity(兼容保留;下载监视改用 fetchSyncView)。
+  - name: KlineApi.fetchSyncView(limit=50)
+    type: "limit: int"
+    desc: 请求 GET /sync/view,下载监视整页快照。
   - name: KlineApi.pauseBackfill() / KlineApi.resumeBackfill()
     type: 无参数
     desc: 请求 POST /backfill/pause、POST /backfill/resume。
@@ -73,8 +85,20 @@ output:
     type: "FailurePage(total: int;items: List<UnitInfo>)"
     desc: 失败项的一页;UnitInfo 另含 key、updatedAt。
   - name: KlineApi.fetchBackfillSources
-    type: "Map<String, SourceStatus(cooldownUntil, requestsToday, refusalCount)>"
+    type: "Map<String, SourceStatus(cooldownUntil, requestsToday, refusalCount, budgetRemaining)>"
     desc: 各数据源状态。
+  - name: KlineApi.fetchSyncQueue
+    type: SyncQueueSummary
+    desc: 队列摘要。
+  - name: KlineApi.fetchSyncConsumers
+    type: "Map<String, SyncConsumer>"
+    desc: 各源消费者。
+  - name: KlineApi.fetchSyncActivity
+    type: SyncActivityPage
+    desc: 活动列表。
+  - name: KlineApi.fetchSyncView
+    type: SyncViewSnapshot
+    desc: queue + workers + queued/running/recent/failed;queued_total 为真实排队总数。
   - name: KlineApi.retryBackfill
     type: int
     desc: 被重新排入的单元数。

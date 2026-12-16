@@ -171,10 +171,9 @@ void main() {
     await Future.delayed(Duration(milliseconds: 20));
     expect(api.requests, contains('datasets'));
     expect(api.requests, contains('stocks:null/null/null/0'));
-    expect(api.requests, contains('sources'));
+    expect(api.requests, isNot(contains('sources')));
     expect(store.state.datasets, isNotEmpty);
     expect(store.state.stocks?.items, isNotEmpty);
-    expect(store.state.sources, isNotEmpty);
     final before = api.requests.length;
     await Future.delayed(Duration(milliseconds: 100));
     expect(api.requests.length, greaterThan(before));

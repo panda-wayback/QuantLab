@@ -191,7 +191,7 @@ void main() {
     testWidgets('在设置里改地址并保存:新地址被保存并用于请求;空地址不生效', (tester) async {
       final f = Fixture(_ok);
       await _pump(tester, f);
-      await tester.tap(find.byKey(const Key('settingsButton')));
+      await tester.tap(find.byKey(const Key('navSettings')));
       await tester.pumpAndSettle();
       expect(
         tester
@@ -202,7 +202,7 @@ void main() {
       );
 
       await tester.enterText(find.byKey(const Key('settingsApiField')), '  ');
-      await tester.tap(find.text('保存'));
+      await tester.tap(find.byKey(const Key('settingsSave')));
       await tester.pumpAndSettle();
       expect(find.text('API 地址不能为空'), findsOneWidget);
       expect(_prefs.getString('apiBaseUrl'), isNull);
@@ -212,7 +212,7 @@ void main() {
         find.byKey(const Key('settingsApiField')),
         '10.0.0.5:9000/',
       );
-      await tester.tap(find.text('保存'));
+      await tester.tap(find.byKey(const Key('settingsSave')));
       await tester.pumpAndSettle();
       expect(_prefs.getString('apiBaseUrl'), 'http://10.0.0.5:9000');
       expect(f.requests, isNotEmpty);
@@ -428,68 +428,82 @@ void main() {
     });
   });
 
-  group('最近查看', () {
-    List<String> names() => _prefs
-        .getStringList('recentStocks')!
-        .map((e) => (jsonDecode(e) as Map)['name'] as String)
-        .toList();
+  group('列表工作台·最近', () {
+    List<String> recentNames() {
+      final raw = _prefs.getString('stockPools');
+      if (raw == null) return const [];
+      final lists = jsonDecode(raw) as List;
+      for (final item in lists) {
+        final m = item as Map<String, dynamic>;
+        if (m['id'] == 'recent') {
+          return [
+            for (final s in (m['members'] as List))
+              (s as Map)['name'] as String,
+          ];
+        }
+      }
+      return const [];
+    }
 
-    testWidgets('加载成功的股票倒序出现,搜索重复查看只保留一条并移到最前,点击右侧栏切换不改顺序', (tester) async {
+    testWidgets('加载成功记入最近;点最近列表切换不改顺序;搜索再查看会置顶', (tester) async {
       final f = Fixture(_ok);
       await _pump(tester, f);
-      expect(names(), ['浦发银行']);
+      expect(recentNames(), ['浦发银行']);
 
       await tester.enterText(find.byKey(const Key('searchField')), '000001');
       await _submit(tester);
-      expect(names(), ['平安银行', '浦发银行']);
+      expect(recentNames(), ['平安银行', '浦发银行']);
 
-      await tester.tap(find.text('浦发银行')); // 右侧栏的条目:切换但不改顺序
+      await tester.tap(find.byKey(const Key('poolTree-recent')));
       await tester.pumpAndSettle();
-      expect(names(), ['平安银行', '浦发银行']);
+      await tester.tap(find.byKey(const Key('poolRow-600000.SH')));
+      await tester.pumpAndSettle();
+      expect(recentNames(), ['平安银行', '浦发银行']);
       expect(_title(tester), '浦发银行 600000.SH');
 
       await tester.enterText(find.byKey(const Key('searchField')), '000001');
-      await _submit(tester); // 搜索框查看已有的股票:移到最前
+      await _submit(tester);
       await tester.enterText(find.byKey(const Key('searchField')), '600000');
       await _submit(tester);
-      expect(names(), ['浦发银行', '平安银行']);
+      expect(recentNames(), ['浦发银行', '平安银行']);
     });
 
-    testWidgets('无数据的不记入', (tester) async {
+    testWidgets('无 K 线也记入最近,方便列表操作', (tester) async {
       final f = Fixture(
         (r) => r.url.path.startsWith('/bars/') ? _json('[]') : _ok(r),
       );
       await _pump(tester, f);
-      expect(_prefs.getStringList('recentStocks'), isNull);
+      expect(recentNames(), ['浦发银行']);
     });
 
-    testWidgets('失败的不记入', (tester) async {
+    testWidgets('失败的不记入最近', (tester) async {
       final f = Fixture((r) => _json('{"detail":"x"}', 502));
       await _pump(tester, f);
-      expect(_prefs.getStringList('recentStocks'), isNull);
+      expect(recentNames(), isEmpty);
     });
 
-    testWidgets('最多 10 只,超过丢弃最旧', (tester) async {
+    testWidgets('最近最多 10 只', (tester) async {
       final seeded = [
         for (var i = 0; i < 10; i++)
           jsonEncode({'symbol': '60100$i.SH', 'name': '股票$i'}),
       ];
       await _pump(tester, Fixture(_ok), prefs: {'recentStocks': seeded});
-      final list = _prefs.getStringList('recentStocks')!;
-      expect(list, hasLength(10));
-      expect(jsonDecode(list.first)['name'], '浦发银行');
-      expect(jsonDecode(list.last)['name'], '股票8');
+      final names = recentNames();
+      expect(names, hasLength(10));
+      expect(names.first, '浦发银行');
     });
 
-    testWidgets('收起后列表隐藏;重启应用后记录保留', (tester) async {
+    testWidgets('收起列表后可展开;重启后最近仍在', (tester) async {
       final f = Fixture(_ok);
       await _pump(tester, f);
-      expect(find.text('最近查看'), findsOneWidget);
-      await tester.tap(find.byKey(const Key('sidebarToggle')));
+      expect(find.byKey(const Key('poolCurrentTitle')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('poolCollapse')));
       await tester.pumpAndSettle();
-      expect(find.text('最近查看'), findsNothing);
+      expect(find.byKey(const Key('poolCurrentTitle')), findsNothing);
+      await tester.tap(find.byKey(const Key('poolExpand')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('poolCurrentTitle')), findsOneWidget);
 
-      // 重启:用同一份本机存储重新创建应用
       await tester.pumpWidget(const SizedBox());
       await tester.pumpWidget(
         KlineApp(
@@ -500,8 +514,10 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('最近查看'), findsOneWidget);
-      expect(find.text('浦发银行'), findsOneWidget);
+      expect(recentNames(), ['浦发银行']);
+      await tester.tap(find.byKey(const Key('poolTree-recent')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('poolRow-600000.SH')), findsOneWidget);
     });
   });
 

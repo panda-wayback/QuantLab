@@ -43,7 +43,7 @@ class BarStore extends ChangeNotifier {
   KlineApi api;
   final DateTime Function()? now;
 
-  /// 一只股票的数据加载成功(有数据)时通知,用于「最近查看」。
+  /// 成功打开一只股票时通知(有无 K 线都算),用于「最近」列表操作。
   final void Function(Stock stock)? onStockLoaded;
 
   /// 补充很慢(访问了数据源)或失败后,两次补充之间至少间隔多久。
@@ -214,8 +214,10 @@ class BarStore extends ChangeNotifier {
           downloads.add(Download(DownloadKind.initial, t, start, end));
         }
         _startPolling();
+        // 一打开就记入最近(右侧可暂无数据),方便左侧列表操作
+        onStockLoaded?.call(s);
       }
-      _afterBarsChanged(newSeries: !keepView);
+      _afterBarsChanged();
       notifyListeners();
     } on ApiException catch (e) {
       if (id != _requestId || _disposed) return;
@@ -235,16 +237,12 @@ class BarStore extends ChangeNotifier {
   }
 
   /// 数据变化后更新状态:有数据 → ok;没数据但在下载 → downloading;否则 empty。
-  void _afterBarsChanged({required bool newSeries}) {
-    final hadStatus = status;
+  void _afterBarsChanged() {
     if (bars.isNotEmpty) {
       status = LoadStatus.ok;
       if (_pendingJump != null) {
         jump = _pendingJump;
         _pendingJump = null;
-      }
-      if (newSeries || hadStatus == LoadStatus.downloading) {
-        onStockLoaded?.call(stock!);
       }
     } else if (downloadOf(DownloadKind.initial) != null ||
         initialDownloadError != null) {
@@ -486,7 +484,7 @@ class BarStore extends ChangeNotifier {
       );
       if (id != _requestId || _disposed) return;
       bars = page.bars;
-      _afterBarsChanged(newSeries: false);
+      _afterBarsChanged();
     } catch (_) {
       // 下次进度变化时再读
     }
@@ -495,7 +493,7 @@ class BarStore extends ChangeNotifier {
   Future<void> _finishDownload(Download d, int id) async {
     if (d.kind == DownloadKind.initial) {
       await _refreshDownloaded(d, id);
-      if (id == _requestId) _afterBarsChanged(newSeries: false);
+      if (id == _requestId) _afterBarsChanged();
       return;
     }
     final older = d.kind == DownloadKind.older;
@@ -523,14 +521,14 @@ class BarStore extends ChangeNotifier {
     if (t.state == 'cancelled') {
       if (d.kind == DownloadKind.older) _olderNeedsDownload = true;
       if (d.kind == DownloadKind.newer) _newerNeedsDownload = true;
-      if (d.kind == DownloadKind.initial) _afterBarsChanged(newSeries: false);
+      if (d.kind == DownloadKind.initial) _afterBarsChanged();
       return;
     }
     final msg = t.error ?? '下载失败';
     switch (d.kind) {
       case DownloadKind.initial:
         initialDownloadError = msg;
-        _afterBarsChanged(newSeries: false);
+        _afterBarsChanged();
       case DownloadKind.older:
         olderFailed = true;
         olderError = msg;
@@ -578,7 +576,7 @@ class BarStore extends ChangeNotifier {
         downloads.add(Download(DownloadKind.initial, t, start, end));
       }
       _startPolling();
-      _afterBarsChanged(newSeries: false);
+      _afterBarsChanged();
     } on ApiException catch (e) {
       initialDownloadError = e.message;
     }

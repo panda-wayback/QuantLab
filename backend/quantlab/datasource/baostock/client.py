@@ -60,17 +60,17 @@ class BaostockClient:
         Capability("minute_bars", freqs=(5,), since=date(2020, 1, 2), max_bars=250),
         Capability("adj_factors"),
     ]
-    # 间隔 2 秒(+0~1 秒随机)、每分钟 30 次、每天 2000 次,约为已知上限(每天约 5 万次)的 4%;
-    # 首次被拒绝冷却 12 小时(本机实测封禁约 12 小时),反复被拒绝加倍,最长 72 小时。
+    # 间隔 1.5 秒(+0~0.5 秒随机)、每分钟 40 次、每天 45000 次(官方约 5 万,留约 10% 余量);
+    # 全日约可顶满日预算;首次被拒绝冷却 12 小时,反复被拒绝加倍,最长 72 小时。
     limits = Limits(
-        request_interval=2.0,
-        request_jitter=1.0,
+        request_interval=1.5,
+        request_jitter=0.5,
         retries=2,
         retry_wait=5.0,
         cooldown_minutes=720,
         max_cooldown_minutes=4320,
-        per_minute=30,
-        per_day=2000,
+        per_minute=40,
+        per_day=45000,
     )
 
     def __init__(self) -> None:

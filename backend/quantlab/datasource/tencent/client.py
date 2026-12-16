@@ -23,15 +23,16 @@ class TencentSource:
     name = "tencent"
     # 实测一次可返回全历史(浦发银行 6449 行、平安银行 8496 行),单次上限按 10000 条声明
     capabilities = [Capability("daily_bars", max_bars=250, bulk_bars=10000)]
+    # 经 AKShare 打腾讯,与新浪同样无公开日额度;节制与 akshare 对齐。
     limits = Limits(
-        request_interval=2.0,
+        request_interval=3.0,
         request_jitter=1.0,
         retries=2,
         retry_wait=5.0,
         cooldown_minutes=60,
         max_cooldown_minutes=720,
-        per_minute=30,
-        per_day=1000,
+        per_minute=20,
+        per_day=15000,
     )
 
     def __init__(self) -> None:

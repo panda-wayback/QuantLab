@@ -13,7 +13,7 @@ input:
     desc: 登出并释放会话;未取过数时安全。
   - name: BaostockClient.capabilities / limits
     type: "list[Capability] / Limits"
-    desc: 能力声明:stock_list;trade_calendar;daily_bars(最早 1990-12-19,单次 ≤ 250 条,后台补全大段 ≤ 10000 条);daily_status(最早 1990-12-19,单次 ≤ 250 条,后台补全大段 ≤ 10000 条);minute_bars(周期 5/15/30/60,最早 2020-01-02,单次 ≤ 250 条);adj_factors。节制:间隔 2 秒加 0~1 秒随机抖动、重试 2 次、重试等待 5 秒、每分钟 30 次、每天 2000 次;首次被拒绝冷却 12 小时(720 分钟),反复被拒绝加倍,最长 72 小时(4320 分钟)。
+    desc: 能力声明:stock_list;trade_calendar;daily_bars(最早 1990-12-19,单次 ≤ 250 条,后台补全大段 ≤ 10000 条);daily_status(最早 1990-12-19,单次 ≤ 250 条,后台补全大段 ≤ 10000 条);minute_bars(周期 5/15/30/60,最早 2020-01-02,单次 ≤ 250 条);adj_factors。节制:间隔 1.5 秒加 0~0.5 秒随机抖动、重试 2 次、重试等待 5 秒、每分钟 40 次、每天 45000 次(官方约 5 万,留约 10% 余量);首次被拒绝冷却 12 小时(720 分钟),反复被拒绝加倍,最长 72 小时(4320 分钟)。
 output:
   - name: BaostockClient.fetch
     type: "list[StockInfo] | pandas.DataFrame"

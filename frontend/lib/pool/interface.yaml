@@ -1,0 +1,44 @@
+name: quantlab.frontend.pool
+function: 股票列表工作台的唯一入口:多收藏组、分类、组合与最近的本机增删改查、成员与顺序,向界面发出变化通知。
+modules: []
+input:
+  - name: "PoolStore(prefs)"
+    type: "prefs: SharedPreferences"
+    desc: 从本机加载列表;若无数据则创建默认「我的自选」与空「最近」。
+  - name: "selectList(id)"
+    type: "id: String"
+    desc: 打开某列表为当前列表(树选中)。
+  - name: "createList(kind, name)"
+    type: "kind: favorites|category|portfolio;name: String"
+    desc: 新建列表并选中;不能建 recent。
+  - name: "renameList(id, name) / deleteList(id)"
+    type: "id、name: String"
+    desc: 重命名或删除;「我的自选」与「最近」不可删。
+  - name: "addMember(listId, stock) / removeMember(listId, symbol) / moveMember(listId, from, to)"
+    type: "listId、symbol、stock、下标"
+    desc: 改成员;最近列表不可手动 add(由 recordRecent 写入)。
+  - name: "toggleFavorite(stock, favoritesListId=null)"
+    type: "stock: Stock;favoritesListId: String|null"
+    desc: 若已在该收藏组则移除,否则加入;null 表示当前收藏组或「我的自选」。
+  - name: "recordRecent(stock)"
+    type: "stock: Stock"
+    desc: 写入「最近」(最多 10,去重置顶);不改变其它列表。
+  - name: "setFilter(keyword)"
+    type: "keyword: String"
+    desc: 过滤当前列表显示(不改持久化)。
+output:
+  - name: 状态
+    type: "lists、currentListId、filter、visibleMembers、favoriteSymbols"
+    desc: 供界面画树与表;favoriteSymbols 为所有收藏组成员代码集合。
+contract:
+  - 只读写本机 SharedPreferences,不发 HTTP。
+  - 列表类型:favorites(可多个,必有「我的自选」)、category、portfolio、recent(仅一个系统列表)。
+  - 同一股票可出现在多个列表;删除列表不删除其它列表中的成员。
+  - 「最近」最多 10 只;recordRecent 在成功打开股票时由 ui 调用(右侧可暂无 K 线)。
+  - 所有写操作后持久化并 notifyListeners。
+depends:
+  - ext:flutter
+  - ext:shared_preferences
+tests:
+  - 空 prefs 启动有「我的自选」与「最近」;createList / addMember / removeMember / toggleFavorite / recordRecent / deleteList 行为符合 contract;「我的自选」不可删。
+  - 重启(新 PoolStore 同 prefs)后成员与顺序保留。

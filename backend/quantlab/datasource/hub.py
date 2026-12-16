@@ -216,10 +216,13 @@ class DataSources:
             with slot.lock:
                 self._load(slot)
                 until = slot.cooldown_until if slot.cooldown_until and slot.cooldown_until > now else None
+                used = self._requests_today(slot)
+                per_day = slot.plugin.limits.per_day
                 out[name] = {
                     "cooldown_until": until,
-                    "requests_today": self._requests_today(slot),
+                    "requests_today": used,
                     "refusal_count": slot.refusal_count,
+                    "budget_remaining": None if per_day is None else max(0, per_day - used),
                 }
         return out
 

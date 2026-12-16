@@ -1,10 +1,13 @@
 name: quantlab.frontend.chart
-function: K 线图与成交量的绘制与交互:时间窗口、拖动与缩放、悬停十字线、点选,需要更多数据时回调通知。
+function: K 线图绘制与交互:蜡烛、多行附图、均线、叠加折线、时间窗口与十字线;本机保存周期/均线/附图配置。
 modules: []
 input:
-  - name: KlineChart(bars, minute, hoverIndex, onHover, generation=0, jump=null, onWindow=null, selectedTime=null, onSelect=null, canLoadOlder/onNeedOlder/olderFailed/pendingOlder, canLoadNewer/onNeedNewer/newerFailed/pendingNewer)
-    type: "bars: List<Bar>(升序);minute: bool;hoverIndex: int|null;onHover: void Function(int?);generation: int;jump: ViewJump|null;onWindow: void Function(DateTime, int)|null;selectedTime: DateTime|null;onSelect: void Function(DateTime?)|null;canLoadOlder/canLoadNewer: bool;onNeedOlder/onNeedNewer: void Function(bool urgent)|null;olderFailed/newerFailed/pendingOlder/pendingNewer: bool"
-    desc: 蜡烛图加成交量柱。generation 变化表示换了数据,窗口回到默认位置;同一代号下 bars 在前面多了若干根,窗口内显示的 K 线保持不变;根数不变(只换了价格)窗口位置和宽度保持不变。jump 是新对象时把窗口移到目标。
+  - name: KlineChart(bars, minute, hoverIndex, onHover, …, maPeriods=[5,10,20], overlays=[], subCharts=[volume])
+    type: "bars;minute;hover…;maPeriods: List<int>;overlays: List<OverlaySeries>;subCharts: List<volume|macd>"
+    desc: 蜡烛+多行附图(自上而下);均线按全量 SMA 再取窗口;叠加按时间对齐后首根收盘对齐到主图。
+  - name: ChartPrefs / PeriodSpec / MaSpec / SubChartSpec / mergeBars
+    type: "本机 SharedPreferences;PeriodSpec(日或分钟根周期);mergeBars 按 n 根合成"
+    desc: 工具条可见周期、选中周期、均线列表、附图列表;自定义日/分钟周期在 fetchPeriod 结果上按 mergeCount 合成显示。
   - name: ViewJump(time, centerCount=null)
     type: "time: DateTime;centerCount: int|null"
     desc: 窗口跳转请求:找到第一根不早于 time 的 K 线;centerCount 为空放在窗口最左端、宽度不变,否则放在正中、宽度为该根数。
@@ -13,7 +16,7 @@ input:
     desc: 无界面依赖,可直接单元测试。
 output:
   - name: 绘制
-    type: "蜡烛、成交量柱、价格刻度、时间刻度(日期一行,分钟 K 再加时间一行)、最新价虚线与标签、十字线与标签、选中竖线"
+    type: "蜡烛、多行附图(VOL/MACD)、价格刻度、时间刻度、最新价虚线与标签、十字线与标签、选中竖线"
     desc: 只画窗口内的 K 线;价格与成交量按窗口内数据自动缩放;pendingOlder/pendingNewer 为 true 且窗口贴着该端时,在对应边缘画斜纹占位(宽 36 像素)。
   - name: 回调
     type: "onHover、onSelect、onWindow、onNeedOlder/onNeedNewer(urgent)"
@@ -23,8 +26,9 @@ contract:
   - 拖动数据跟着鼠标走;缩放保持鼠标下那根的位置不变;键盘 ←/→ 平移、↑/↓ 缩放。
   - 回调只在 canLoadOlder(canLoadNewer)为 true 时发出;olderFailed(newerFailed)为 true 时只在用户拖动时才再次回调。
   - 本 Module 不访问网络,不依赖数据仓库。
+  - 附图最多 4 行;同类型附图不重复添加(由上层指标管理约束)。
 depends:
   - ext:flutter
 tests:
-  - 纯计算单元测试:涨跌颜色(平盘为红)、涨跌幅、成交量简写、价格与成交量到屏幕坐标的映射、按位置找最近一根;时间窗口的默认位置、平移与缩放的边界、以指定位置为中心缩放、跳转到指定一根、总根数变化后保持位置;近端判定(不足两个窗口为近,不足半个窗口为紧急)。
+  - 纯计算单元测试:涨跌颜色(平盘为红)、涨跌幅、成交量简写、价格与成交量到屏幕坐标的映射、按位置找最近一根;时间窗口的默认位置、平移与缩放的边界、以指定位置为中心缩放、跳转到指定一根、总根数变化后保持位置;近端判定(不足两个窗口为近,不足半个窗口为紧急);mergeBars 合成。
   - 经界面验证:拖动、缩放、键盘、悬停、点选、跳转、补充时窗口内 K 线不跳动(见 frontend 的测试)。

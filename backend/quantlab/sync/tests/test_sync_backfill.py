@@ -151,6 +151,39 @@ def test_backfill_yields_to_user_task_between_chunks(src):
         db.close()
 
 
+def test_user_subset_upgrades_covering_backfill_task(src):
+    """用户查看落在补全覆盖范围内 → 升为 user 并复用,不另开干等任务。"""
+    svc, db = make(src)
+    try:
+        b = svc.submit(SYM, "daily", date(2024, 1, 1), date(2024, 2, 29), priority="backfill")
+        u = svc.submit(SYM, "daily", date(2024, 1, 10), date(2024, 1, 20))
+        assert u.id == b.id and u.priority == "user"
+        svc.wait(u.id, timeout=5)
+        assert svc.get(b.id).state == "done"
+    finally:
+        svc.close()
+        db.close()
+
+
+def test_user_task_cuts_in_before_next_large_backfill_chunk(src):
+    """补全大段进行中提交用户任务 → 当前段后立刻做用户股票。"""
+    src.delay = 0.05
+    # bulk 很大,但会被 500 天上限拆开,好插入
+    svc, db = make(src, bulk=10000)
+    try:
+        b = svc.submit(SYM, "daily", date(2020, 1, 1), date(2024, 2, 29), priority="backfill")
+        assert wait_until(lambda: len(src.calls_of("fetch_daily_bars")) >= 1)
+        u = svc.submit(S1, "daily", date(2024, 1, 1), date(2024, 1, 31))
+        svc.wait(u.id, timeout=10)
+        order = [c[1] for c in src.calls_of("fetch_daily_bars")]
+        # 先至少有一段补全,紧接着用户股票,而不是把补全整段跑完
+        assert order[0] == SYM and order.index(S1) == 1
+        svc.wait(b.id, timeout=30)
+    finally:
+        svc.close()
+        db.close()
+
+
 def test_pause_returns_running_backfill_to_queue_and_resume_continues(src):
     src.delay = 0.1
     svc, db = make(src)
@@ -423,3 +456,73 @@ def test_backup_can_pick_up_task_after_primary_fails_without_touching_primary_ag
         svc.close()
         db.close()
 
+
+
+def test_queue_summary_and_consumers_and_activity(env):
+    svc, db, src = env
+    assert svc.queue_summary() == {
+        "queued_user": 0, "queued_backfill": 0, "running": 0, "done_today": 0, "failed_today": 0,
+    }
+    cons = svc.consumers()
+    assert list(cons) == [src.name]
+    assert cons[src.name]["state"] == "normal"
+    assert cons[src.name]["current"] is None
+    assert cons[src.name]["claimable"] == 0
+
+    t = svc.submit(SYM, "daily", date(2024, 1, 1), date(2024, 1, 31), priority="user")
+    assert svc.wait(t.id, timeout=5).state == "done"
+    q = svc.queue_summary()
+    assert q["done_today"] == 1 and q["failed_today"] == 0 and q["running"] == 0
+    recent = svc.activity("recent", limit=10)
+    assert recent and recent[0]["id"] == t.id and recent[0]["source"] == src.name
+    assert recent[0]["priority"] == "user" and recent[0]["state"] == "done"
+    assert svc.activity("failed") == []
+    with pytest.raises(ValueError):
+        svc.activity("bogus")
+    snap = svc.view()
+    assert set(snap) >= {
+        "queue", "workers", "queued", "queued_total", "running", "recent", "failed",
+    }
+    assert snap["queue"]["done_today"] == 1
+    assert src.name in snap["workers"]
+    assert snap["queued"] == [] and snap["queued_total"] == 0
+    assert snap["running"] == []
+    assert snap["recent"] and snap["recent"][0]["id"] == t.id
+    assert snap["failed"] == []
+
+
+def test_view_queued_items_while_paused(env):
+    """暂停补全时排队任务出现在 view.queued,source 为 None。"""
+    svc, db, src = env
+    svc.set_backfill_paused(True)
+    t = svc.submit(SYM, "daily", date(2024, 1, 1), date(2024, 1, 31), priority="backfill")
+    time.sleep(0.05)
+    snap = svc.view()
+    assert snap["queued_total"] >= 1
+    assert any(i["id"] == t.id and i["source"] is None and i["state"] == "queued" for i in snap["queued"])
+    assert snap["running"] == []
+    svc.set_backfill_paused(False)
+    assert svc.wait(t.id, timeout=5).state == "done"
+    snap2 = svc.view()
+    assert snap2["queued_total"] == 0
+    assert any(i["id"] == t.id and i["state"] == "done" for i in snap2["recent"])
+
+
+def test_activity_failed_records_source_exclusion():
+    svc, db, main, backup = make_two(
+        [Capability("daily_bars", max_bars=261)],
+        [Capability("daily_bars", max_bars=261)],
+    )
+    main.name = "main"
+    backup.name = "backup"
+    main.fail_next["fetch_daily_bars"] = 99
+    try:
+        t = svc.submit(SYM, "daily", date(2024, 1, 1), date(2024, 1, 31))
+        assert svc.wait(t.id, timeout=5).state == "done"
+        fails = svc.activity("failed")
+        assert any(f["source"] == "main" and f["id"] == t.id for f in fails)
+        assert svc.queue_summary()["done_today"] == 1
+        assert svc.queue_summary()["failed_today"] == 0  # 最终成功不算 failed_today
+    finally:
+        svc.close()
+        db.close()

@@ -1,13 +1,25 @@
 name: quantlab.api
-function: HTTP 接口:股票列表、日 K、分钟 K(含缺失区间与后台下载任务)、下载任务的查询与取消、后台补全的进度查询与控制;行情数据经 adapter 取得,补全经 backfill。
+function: HTTP 接口:股票列表、日 K、分钟 K(含缺失区间与后台下载任务)、下载任务的查询与取消、任务消费观察、后台补全的进度查询与控制;行情数据经 adapter 取得,消费观察经 sync,补全经 backfill。
 modules: []
 input:
-  - name: create_app(adapter, backfill=None)
-    type: "adapter: quantlab.adapter.Adapter;backfill: quantlab.backfill.BackfillService|None"
-    desc: 创建 FastAPI 应用;不访问网络。数据库与数据源由调用方通过 adapter 注入;应用不负责关闭 adapter 与 backfill。backfill 为 None 时 /backfill/* 一律返回 404(detail 为「后台补全未启用」)。
+  - name: create_app(adapter, backfill=None, sync=None)
+    type: "adapter: quantlab.adapter.Adapter;backfill: quantlab.backfill.BackfillService|None;sync: quantlab.sync.SyncService|None"
+    desc: 创建 FastAPI 应用;不访问网络。数据库与数据源由调用方通过 adapter 注入;应用不负责关闭 adapter、backfill 与 sync。backfill 为 None 时 /backfill/* 一律返回 404(detail 为「后台补全未启用」)。sync 为 None 时 /sync/queue、/sync/consumers、/sync/activity、/sync/view 返回空摘要(全 0 / 空对象 / 空列表)。
   - name: "GET /sync/tasks"
     type: 无参数
     desc: 列出后台下载任务(只含用户查看产生的任务,不含后台补全任务)。
+  - name: "GET /sync/queue"
+    type: 无参数
+    desc: 任务队列摘要(高优/低优排队、在途、今日完成/失败)。
+  - name: "GET /sync/consumers"
+    type: 无参数
+    desc: 各数据源消费者状态。
+  - name: "GET /sync/activity"
+    type: "查询参数 kind: running|recent|failed(必填);limit: int(1~200,默认 50)"
+    desc: 在途 / 最近完成 / 消费失败列表。
+  - name: "GET /sync/view"
+    type: "查询参数 limit: int(1~200,默认 50)"
+    desc: 下载监视整页快照(队列摘要、各源、排队/在途/最近完成/失败)。
   - name: "GET /backfill/status"
     type: 无参数
     desc: 后台补全的整体状态与进度。
@@ -69,6 +81,18 @@ output:
   - name: "GET /sync/tasks"
     type: "HTTP 200,JSON 数组,元素为 {id, symbol, dataset, start, end, state, done, total, error}"
     desc: 下载任务,按提交先后;dataset 为 daily、daily_status 或 minute_5(分钟数据只取 5 分钟,15/30/60 由查询时合成);state 为 queued|running|done|failed|cancelled;done/total 为已完成/共需小段数;error 为失败原因或 null。
+  - name: "GET /sync/queue"
+    type: "HTTP 200,JSON 对象 {queued_user, queued_backfill, running, done_today, failed_today}"
+    desc: 字段均为 int;sync 为 None 时全为 0。
+  - name: "GET /sync/consumers"
+    type: "HTTP 200,JSON 对象,键为源名字,值为 {state, cooldown_until, requests_today, budget_remaining, claimable, current}"
+    desc: state 为 normal|cooling|unavailable;cooldown_until 为 YYYY-MM-DD HH:MM:SS 或 null;current 为活动项或 null;sync 为 None 时为 {}。
+  - name: "GET /sync/activity"
+    type: "HTTP 200,JSON 对象 {total, items};items 元素为 {id, source, priority, dataset, symbol, start, end, state, error, elapsed_seconds, at}"
+    desc: 时间为 YYYY-MM-DD HH:MM:SS 或 null;日期为 YYYY-MM-DD 或 null;kind 非法返回 422;sync 为 None 时 total 为 0、items 为 []。
+  - name: "GET /sync/view"
+    type: "HTTP 200,JSON 对象 {queue, workers, queued, queued_total, running, recent, failed}"
+    desc: queue 同 /sync/queue;workers 同 /sync/consumers;queued/running/recent/failed 为活动项数组;queued_total 为真实排队总数;sync 为 None 时空摘要。
   - name: "GET /sync/tasks/{task_id}"
     type: "HTTP 200,JSON 对象,字段同上"
     desc: 单个下载任务,不存在返回 404。
@@ -98,19 +122,20 @@ output:
     desc: retried 为被重新排入的单元数。
 contract:
   - 除取消下载任务(DELETE /sync/tasks/{task_id})与补全控制(POST /backfill/pause、resume、retry)外没有写入、修改、删除接口,没有执行任意 SQL 的接口。
-  - 补全进度与控制经 backfill 取得;查询补全进度不访问网络、不被下载阻塞。
-  - 所有数据都经 adapter 取得;默认(fetch=background)读取立即返回本地已有的数据,缺的区间在后台下载,完成后再次读取即可得到;fetch=wait 才会等待下载,首次查询较长区间时响应较慢。
+  - 补全进度与控制经 backfill 取得;任务消费观察经 sync 取得;查询补全与消费观察不访问网络、不被下载阻塞。
+  - 所有行情数据都经 adapter 取得;默认(fetch=background)读取立即返回本地已有的数据,缺的区间在后台下载,完成后再次读取即可得到;fetch=wait 才会等待下载,首次查询较长区间时响应较慢。
   - 价格、成交量等数值按 adapter 返回的原样输出;缺失值(如没有换手率)输出为 null,不输出 NaN。
   - 查询区间没有数据(如停牌、上市之前、start 晚于 end)返回 200 和 [],不是错误。
   - '错误响应的 JSON 为 {"detail": "错误说明"}。'
   - 股票代码、复权方式、分钟周期的取值非法返回 400;查询区间过大(数据库缺的部分需向数据源请求的次数超过上限)返回 400,detail 提示缩小起止日期;必填参数缺失、参数类型或日期格式错误、limit/offset 越界返回 422。
   - 股票不在股票列表中(含北交所股票)返回 404。
   - fetch=wait 时网络或数据源故障、数据库又没有所需数据返回 502;故障的区间下次查询会重试。fetch=none 与 background 不会因数据源故障报错,失败体现在任务的 state 与 error 上。
-  - fetch 取值非法返回 422;下载任务不存在返回 404;补全的 status、board 取值非法、limit/offset 越界返回 422。
+  - fetch 取值非法返回 422;下载任务不存在返回 404;补全的 status、board 取值非法、limit/offset 越界返回 422;activity 的 kind 非法返回 422。
   - 同一应用可被多个请求并发调用;同一只股票的同一种数据被同时查询时只下载一次;读取不被下载阻塞。
 depends:
   - backend/quantlab/adapter
   - backend/quantlab/backfill
+  - backend/quantlab/sync
   - backend/quantlab/models
   - ext:fastapi
   - ext:pandas
@@ -120,7 +145,7 @@ errors:
   - code: "404"
     desc: 股票不在股票列表中(含 /backfill/stocks/{symbol});下载任务不存在;后台补全未启用。
   - code: "422"
-    desc: 必填参数缺失,参数类型或日期格式错误,limit 或 offset 越界,fetch 取值非法。
+    desc: 必填参数缺失,参数类型或日期格式错误,limit 或 offset 越界,fetch 取值非法,activity kind 非法。
   - code: "502"
     desc: fetch=wait 时网络或数据源故障,无法获得所需数据。
 tests:
@@ -137,3 +162,4 @@ tests:
   - 应用中除 DELETE /sync/tasks/{task_id} 与 POST /backfill/pause、resume、retry 外没有 POST、PUT、DELETE 路由。
   - 用假 BackfillService:GET /backfill/status、datasets、stocks、stocks/{symbol}、failures、sources 的字段与格式正确,stocks 的过滤与分页参数传递正确、非法 status/board 返回 422;POST pause、resume 返回操作后的状态,retry 返回 retried 并支持 dataset/key;不存在的股票返回 404;backfill 为 None 时 /backfill/* 返回 404。
   - GET /sync/tasks 不含补全任务;查询补全进度时下载很慢也立即返回。
+  - 注入 sync:GET /sync/queue、/sync/consumers、/sync/activity、/sync/view 字段正确;kind 非法 422;sync 为 None 时返回空摘要。

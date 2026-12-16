@@ -46,15 +46,16 @@ class AkshareSource:
             "minute_bars", freqs=(5,), recent_days=_MINUTE_RECENT_DAYS, max_bars=250
         ),
     ]
+    # 新浪无公开日额度,靠间隔防封;社区经验约 4~5 秒较稳,取 3 秒略快再观察。
     limits = Limits(
-        request_interval=2.0,
+        request_interval=3.0,
         request_jitter=1.0,
         retries=2,
         retry_wait=5.0,
         cooldown_minutes=60,
         max_cooldown_minutes=720,
-        per_minute=30,
-        per_day=1000,
+        per_minute=20,
+        per_day=15000,
     )
 
     def __init__(self) -> None:

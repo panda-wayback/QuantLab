@@ -31,7 +31,7 @@ def build_app(settings: Settings, sources=None) -> FastAPI:
         sync = SyncService(db, sources, settings, unknown_source=UNKNOWN_SOURCE)
         adapter = Adapter(db, settings, sources=sources, sync=sync)
         backfill = BackfillService(db, sync, settings)
-        app = create_app(adapter, backfill=backfill)
+        app = create_app(adapter, backfill=backfill, sync=sync)
     except Exception:
         sources.close()
         db.close()

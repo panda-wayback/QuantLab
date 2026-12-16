@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from quantlab.config import Settings
 from quantlab.datasource import DataSources, SourceError
@@ -12,9 +12,18 @@ from quantlab.sync.errors import RangeTooLargeError, TaskCancelledError
 
 log = logging.getLogger("quantlab.sync")
 
+_BEIJING = timezone(timedelta(hours=8))
 _DAILY_CHUNK_DAYS = 365  # 数据源没有声明单次请求区间时的默认值
 _MINUTE_CHUNK_DAYS = 20
+# 补全大段上限:再大也拆开,否则一次请求可拖很久、用户任务无法插队
+_MAX_BACKFILL_CHUNK_DAYS = 500
 _KEEP_FINISHED = 200  # 每种优先级最多保留多少个已结束的任务供查询
+_ATTEMPT_FAIL_KEEP = 100
+_ACTIVITY_KINDS = ("running", "recent", "failed")
+
+
+def _beijing_now() -> datetime:
+    return datetime.now(_BEIJING).replace(tzinfo=None)
 
 QUEUED, RUNNING, DONE, FAILED, CANCELLED = "queued", "running", "done", "failed", "cancelled"
 _ACTIVE = (QUEUED, RUNNING)
@@ -58,6 +67,10 @@ class _Task:
         self.exc: Exception | None = None
         self.cancel_requested = False
         self.excluded: set[str] = set()  # 取数失败、本任务不再使用的数据源
+        self.current_source: str | None = None
+        self.last_source: str | None = None
+        self.started_at: datetime | None = None
+        self.finished_at: datetime | None = None
 
     def info(self) -> TaskInfo:
         return TaskInfo(
@@ -104,6 +117,27 @@ class SyncService:
         self._closed = False
         self._workers: list[threading.Thread] = []
         self._busy: set[str] = set()  # 正在执行任务的源名字
+        self._attempt_failures: deque[dict] = deque(maxlen=_ATTEMPT_FAIL_KEEP)
+        self._done_today = 0
+        self._failed_today = 0
+        self._today: date = _beijing_now().date()
+        # 观察快照:干活的线程发布,订阅方只读,不抢 _cond
+        self._obs_lock = threading.Lock()
+        self._obs: dict = {
+            "queue": {
+                "queued_user": 0,
+                "queued_backfill": 0,
+                "running": 0,
+                "done_today": 0,
+                "failed_today": 0,
+            },
+            "queued": 0,
+            "queued_items": [],
+            "currents": {},
+            "running": [],
+            "recent": [],
+            "failed": [],
+        }
 
     # ------------------------------------------------------------ 对外
     def submit(
@@ -132,10 +166,21 @@ class SyncService:
             if self._closed:
                 raise RuntimeError("SyncService 已关闭")
             for t in self._tasks.values():
+                if t.state not in _ACTIVE or t.snapshot:
+                    continue
+                if (t.symbol, t.dataset) != (symbol, dataset):
+                    continue
+                # 完全同一区间 → 复用并升优先级
+                if (t.lo, t.hi) == (lo, hi):
+                    self._upgrade(t, priority)
+                    return t.info()
+                # 用户查看落在已有未结束任务的覆盖范围内 → 升为高优并复用(避免另排一条干等)
                 if (
-                    t.state in _ACTIVE
-                    and not t.snapshot
-                    and (t.symbol, t.dataset, t.lo, t.hi) == (symbol, dataset, lo, hi)
+                    priority == USER
+                    and t.lo is not None
+                    and t.hi is not None
+                    and t.lo <= lo
+                    and t.hi >= hi
                 ):
                     self._upgrade(t, priority)
                     return t.info()
@@ -160,10 +205,99 @@ class SyncService:
     def set_backfill_paused(self, paused: bool) -> None:
         with self._cond:
             self._paused = bool(paused)
-            self._cond.notify_all()
+            self._kick()
 
     def source_status(self) -> dict[str, dict]:
         return self._sources.status()
+
+    def queue_summary(self) -> dict[str, int]:
+        """订阅快照:不抢工作锁。"""
+        with self._obs_lock:
+            return dict(self._obs["queue"])
+
+    def consumers(self) -> dict[str, dict]:
+        """订阅快照 + 数据源状态(锁外);不抢工作锁。"""
+        status = self._sources.status()
+        with self._obs_lock:
+            currents = dict(self._obs["currents"])
+            queued = self._obs["queued"]
+        out = {}
+        for name in self._sources.source_names():
+            st = status.get(name, {})
+            until = st.get("cooldown_until")
+            out[name] = {
+                "state": "cooling" if until is not None else "normal",
+                "cooldown_until": until,
+                "requests_today": int(st.get("requests_today", 0)),
+                "budget_remaining": st.get("budget_remaining"),
+                "claimable": queued,
+                "current": currents.get(name),
+            }
+        return out
+
+    def activity(self, kind: str, limit: int = 50) -> list[dict]:
+        """订阅快照:不抢工作锁。"""
+        if kind not in _ACTIVITY_KINDS:
+            raise ValueError(f"kind 必须是 {list(_ACTIVITY_KINDS)} 之一: {kind!r}")
+        limit = max(1, min(int(limit), 200))
+        with self._obs_lock:
+            items = list(self._obs[kind])
+        if kind == "running":
+            # 耗时按读的时刻重算,其余字段来自快照
+            now = _beijing_now()
+            refreshed = []
+            for it in items:
+                row = dict(it)
+                started = row.pop("_started_at", None)
+                if started is not None:
+                    row["elapsed_seconds"] = max(0.0, (now - started).total_seconds())
+                refreshed.append(row)
+            items = refreshed
+        return items[:limit]
+
+    def view(self, limit: int = 50) -> dict:
+        """整页观察快照:队列摘要 + 各源 + 排队/在途/最近完成/失败;不抢工作锁。"""
+        limit = max(1, min(int(limit), 200))
+        status = self._sources.status()
+        with self._obs_lock:
+            queue = dict(self._obs["queue"])
+            currents = dict(self._obs["currents"])
+            queued_count = int(self._obs["queued"])
+            queued_items = list(self._obs.get("queued_items", []))
+            running = list(self._obs["running"])
+            recent = list(self._obs["recent"])
+            failed = list(self._obs["failed"])
+        now = _beijing_now()
+
+        def _refresh(it: dict) -> dict:
+            row = dict(it)
+            started = row.pop("_started_at", None)
+            if started is not None:
+                row["elapsed_seconds"] = max(0.0, (now - started).total_seconds())
+            return row
+
+        workers = {}
+        for name in self._sources.source_names():
+            st = status.get(name, {})
+            until = st.get("cooldown_until")
+            cur = currents.get(name)
+            workers[name] = {
+                "state": "cooling" if until is not None else "normal",
+                "cooldown_until": until,
+                "requests_today": int(st.get("requests_today", 0)),
+                "budget_remaining": st.get("budget_remaining"),
+                "claimable": queued_count,
+                "current": None if cur is None else _refresh(cur),
+            }
+        return {
+            "queue": queue,
+            "workers": workers,
+            "queued": [_refresh(it) for it in queued_items[:limit]],
+            "queued_total": queued_count,
+            "running": [_refresh(it) for it in running[:limit]],
+            "recent": [dict(it) for it in recent[:limit]],
+            "failed": [dict(it) for it in failed[:limit]],
+        }
 
     def wait(self, task_id: int, timeout: float | None = None) -> TaskInfo:
         """等任务结束;失败时抛出原错误(如 SourceError),被取消时抛 TaskCancelledError。"""
@@ -197,7 +331,7 @@ class SyncService:
             if task.state == QUEUED:
                 self._queues[task.priority].remove(task)
                 task.state = CANCELLED
-                self._cond.notify_all()
+                self._kick()
             elif task.state == RUNNING:
                 task.cancel_requested = True
             return task.info()
@@ -212,19 +346,73 @@ class SyncService:
             for t in self._tasks.values():
                 if t.state == RUNNING:
                     t.cancel_requested = True
-            self._cond.notify_all()
+            self._kick()
             workers = list(self._workers)
         for worker in workers:
             worker.join(timeout=10)
 
     # ------------------------------------------------------------ 内部
+    def _kick(self) -> None:
+        """调用时持有 _cond:发布观察快照并唤醒工人。"""
+        self._publish_obs()
+        self._cond.notify_all()
+
+    def _publish_obs(self) -> None:
+        """调用时持有 _cond:把当前队列/在途等打成只读快照,供订阅方无锁阅读。"""
+        self._roll_today()
+        running = [
+            self._activity_item(t, source=t.current_source, for_obs=True)
+            for t in self._tasks.values()
+            if t.state == RUNNING
+        ]
+        running.sort(key=lambda x: x.get("at") or datetime.min, reverse=True)
+        recent = [
+            self._activity_item(t, source=t.last_source)
+            for t in self._tasks.values()
+            if t.state == DONE
+        ]
+        recent.sort(key=lambda x: x.get("at") or datetime.min, reverse=True)
+        failed = list(self._attempt_failures)
+        failed.reverse()
+        currents = {
+            t.current_source: self._activity_item(t, source=t.current_source, for_obs=True)
+            for t in self._tasks.values()
+            if t.state == RUNNING and t.current_source
+        }
+        # 排队展示顺序与领任务一致:用户最近提交优先,补全按提交先后
+        queued_items = [
+            self._activity_item(t, source=None)
+            for t in reversed(self._queues[USER])
+        ] + [
+            self._activity_item(t, source=None)
+            for t in self._queues[BACKFILL]
+        ]
+        queued = len(queued_items)
+        snap = {
+            "queue": {
+                "queued_user": len(self._queues[USER]),
+                "queued_backfill": len(self._queues[BACKFILL]),
+                "running": sum(1 for t in self._tasks.values() if t.state == RUNNING),
+                "done_today": self._done_today,
+                "failed_today": self._failed_today,
+            },
+            "queued": queued,
+            "queued_items": queued_items[:50],
+            "currents": currents,
+            "running": running[:50],
+            "recent": recent[:50],
+            "failed": failed[:50],
+        }
+        with self._obs_lock:
+            self._obs = snap
+
     def _enqueue(self, task: _Task) -> TaskInfo:
         self._next_id += 1
         self._tasks[task.id] = task
         self._queues[task.priority].append(task)
         self._trim()
         self._ensure_workers()
-        self._cond.notify_all()
+        self._kick()
         return task.info()
 
     def _upgrade(self, task: _Task, priority: str) -> None:
@@ -234,7 +422,7 @@ class SyncService:
                 self._queues[BACKFILL].remove(task)
                 self._queues[USER].append(task)
             task.priority = USER
-            self._cond.notify_all()
+            self._kick()
 
     def _span_days(self, dataset: str, freq, bulk: bool) -> int:
         """各候选源的单次最大区间里最小的那个(保证任何一个候选源都接得住)。"""
@@ -261,6 +449,58 @@ class SyncService:
                 days = self._span_days(dataset, freq, backfill)
                 n += len(list(_chunks_desc(a, b, days) if backfill else _chunks(a, b, days)))
         return n
+
+    def _roll_today(self) -> None:
+        """调用时持有锁:跨北京时间自然日则今日计数归零。"""
+        today = _beijing_now().date()
+        if today != self._today:
+            self._today = today
+            self._done_today = 0
+            self._failed_today = 0
+
+    def _activity_item(self, task: _Task, source: str | None, *, for_obs: bool = False) -> dict:
+        now = _beijing_now()
+        elapsed = None
+        at = task.finished_at or task.started_at
+        if task.state == RUNNING and task.started_at is not None:
+            elapsed = max(0.0, (now - task.started_at).total_seconds())
+            at = task.started_at
+        elif task.started_at is not None and task.finished_at is not None:
+            elapsed = max(0.0, (task.finished_at - task.started_at).total_seconds())
+        item = {
+            "id": task.id,
+            "source": source,
+            "priority": task.priority,
+            "dataset": task.dataset,
+            "symbol": task.symbol,
+            "start": task.lo,
+            "end": task.hi,
+            "state": task.state,
+            "error": None if task.exc is None else str(task.exc),
+            "elapsed_seconds": elapsed,
+            "at": at,
+        }
+        if for_obs and task.started_at is not None:
+            item["_started_at"] = task.started_at
+        return item
+
+    def _record_attempt_failure(self, task: _Task, source: str, exc: BaseException | None) -> None:
+        """调用时持有锁:写入消费失败环缓。"""
+        self._attempt_failures.append(
+            {
+                "id": task.id,
+                "source": source,
+                "priority": task.priority,
+                "dataset": task.dataset,
+                "symbol": task.symbol,
+                "start": task.lo,
+                "end": task.hi,
+                "state": "failed",
+                "error": None if exc is None else str(exc),
+                "elapsed_seconds": None,
+                "at": _beijing_now(),
+            }
+        )
 
     def _trim(self) -> None:
         for prio in (USER, BACKFILL):
@@ -300,21 +540,42 @@ class SyncService:
         name, params = self._cap_query(task)
         return [s for s in self._sources.capable_sources(name, **params) if s not in task.excluded]
 
-    def _is_preferred(self, task: _Task, source: str) -> bool:
-        """在空闲且能做这个任务的源里,按优先级第一个源才有资格领它(确定性地优先主源)。"""
+    def _cooling_sources(self) -> frozenset[str]:
+        """锁外调用:当前仍在冷却的源。"""
+        now = _beijing_now()
+        out: set[str] = set()
+        for name, st in self._sources.status().items():
+            until = st.get("cooldown_until")
+            if until is not None and until > now:
+                out.add(name)
+        return frozenset(out)
+
+    def _source_idle(self, source: str, cooling: frozenset[str]) -> bool:
+        """未在取数且未冷却。cooling 在锁外算好传入,禁止在锁内调 status()。"""
+        return source not in self._busy and source not in cooling
+
+    def _is_preferred(self, task: _Task, source: str, cooling: frozenset[str]) -> bool:
+        """在空闲(且未冷却)且能做这个任务的源里,按优先级第一个源才有资格领它。"""
         for s in self._available_sources(task):
-            if s in self._busy:
+            if not self._source_idle(s, cooling):
                 continue
             return s == source
         return False
 
-    def _next_task(self, source: str) -> _Task | None:
+    def _user_waiting_for(self, source: str) -> bool:
+        """调用时持有锁:是否有该源能做的用户任务在排队。"""
+        return any(
+            source not in t.excluded and self._can_handle(t, source)
+            for t in self._queues[USER]
+        )
+
+    def _next_task(self, source: str, cooling: frozenset[str]) -> _Task | None:
         """调用时持有锁:为这个消费者领一个它空闲时能做的任务。
         用户任务先于补全任务;用户任务最近提交的先做,补全任务按提交先后。"""
         for task in reversed(self._queues[USER]):
             if source in task.excluded or not self._can_handle(task, source):
                 continue
-            if not self._is_preferred(task, source):
+            if not self._is_preferred(task, source, cooling):
                 continue
             self._queues[USER].remove(task)
             return task
@@ -322,7 +583,7 @@ class SyncService:
             for task in self._queues[BACKFILL]:
                 if source in task.excluded or not self._can_handle(task, source):
                     continue
-                if not self._is_preferred(task, source):
+                if not self._is_preferred(task, source, cooling):
                     continue
                 self._queues[BACKFILL].remove(task)
                 return task
@@ -338,40 +599,50 @@ class SyncService:
 
     def _loop(self, source: str) -> None:
         while True:
+            # 冷却集合在锁外算,避免持锁调 status 把观察接口堵死
+            cooling = self._cooling_sources()
             with self._cond:
-                task = None
-                while not self._closed:
-                    task = self._next_task(source)
-                    if task is not None:
-                        break
-                    self._cond.wait()
                 if self._closed:
                     return
+                task = self._next_task(source, cooling)
+                if task is None:
+                    # 超时醒来以便刷新冷却;有新任务时 notify 会立刻醒
+                    self._cond.wait(timeout=2.0)
+                    continue
                 task.state = RUNNING
+                task.current_source = source
+                task.last_source = source
+                task.started_at = _beijing_now()
                 self._busy.add(source)
-                self._cond.notify_all()
+                self._kick()
+            attempt_recorded = False
             try:
                 self._run(task, source)
                 state, exc = DONE, None
             except _Yield:
                 with self._cond:
                     self._busy.discard(source)
+                    task.current_source = None
                     if self._closed:
                         task.state = CANCELLED
+                        task.finished_at = _beijing_now()
                     else:
                         self._requeue(task)
-                    self._cond.notify_all()
+                    self._kick()
                 continue
             except _Requeue as r:
                 with self._cond:
                     task.excluded.add(source)
                     self._busy.discard(source)
+                    task.current_source = None
+                    self._record_attempt_failure(task, source, r.exc)
+                    attempt_recorded = True
                     alternative = (not self._closed) and bool(self._available_sources(task))
                 if alternative:
                     log.warning("数据源 %s 取任务 %s 失败,放回队列换下一个源: %s", source, task.id, r.exc)
                     with self._cond:
                         self._requeue(task)
-                        self._cond.notify_all()
+                        self._kick()
                     continue
                 if self._closed or task.cancel_requested:
                     state, exc = CANCELLED, None
@@ -385,10 +656,20 @@ class SyncService:
                 state, exc = FAILED, e
             with self._cond:
                 self._busy.discard(source)
+                task.current_source = None
                 task.state = state
                 task.exc = exc
+                task.finished_at = _beijing_now()
+                if state == DONE:
+                    self._roll_today()
+                    self._done_today += 1
+                elif state == FAILED:
+                    self._roll_today()
+                    self._failed_today += 1
+                    if not attempt_recorded:
+                        self._record_attempt_failure(task, source, exc)
                 self._trim()
-                self._cond.notify_all()
+                self._kick()
 
     def _stop_requested(self, task: _Task) -> bool:
         with self._cond:
@@ -400,10 +681,7 @@ class SyncService:
                 return False
             if self._paused:
                 return True
-            return any(
-                source not in t.excluded and self._can_handle(t, source)
-                for t in self._queues[USER]
-            )
+            return self._user_waiting_for(source)
 
     def _fetch_from(self, task: _Task, dataset: str, source: str, **params):
         """只向指定的源取这一段。取数失败由消费者放回队列换源。"""
@@ -414,6 +692,9 @@ class SyncService:
     def _run(self, task: _Task, source: str) -> None:
         if task.snapshot:
             return self._run_snapshot(task, source)
+        # 领到补全任务时若已有用户任务在等,先让路(避免开跑一大段才发现)
+        if task.priority == BACKFILL and self._should_yield(task, source):
+            raise _Yield
         sym, dataset, freq = task.symbol, task.dataset, task.freq
         # 排队期间别的任务可能已补上一部分:开始时重新算缺口
         gaps = self._store.missing_ranges(sym, dataset, task.lo, task.hi)
@@ -436,12 +717,24 @@ class SyncService:
         for a, b in ranges:
             self._run_range(task, source, sym, dataset, freq, a, b, backfill)
 
-    def _count_for_source(self, ranges, dataset, freq, backfill, source) -> int:
-        """按这个消费者自己的源的单次最大区间算需要几段。"""
+    def _chunk_days(self, dataset, freq, backfill: bool, source: str) -> int:
+        """单次请求区间天数。有用户任务在等时补全改用小段;大段再设上限便于让路。"""
         name = self._source_dataset(dataset, freq)
-        days = self._sources.span_days_for(name, source, freq=freq, bulk=backfill)
+        use_bulk = backfill
+        if use_bulk:
+            with self._cond:
+                if self._user_waiting_for(source):
+                    use_bulk = False
+        days = self._sources.span_days_for(name, source, freq=freq, bulk=use_bulk)
         if days is None:
             days = _DAILY_CHUNK_DAYS if freq is None else _MINUTE_CHUNK_DAYS
+        if backfill and days > _MAX_BACKFILL_CHUNK_DAYS:
+            days = _MAX_BACKFILL_CHUNK_DAYS
+        return days
+
+    def _count_for_source(self, ranges, dataset, freq, backfill, source) -> int:
+        """按这个消费者自己的源的单次最大区间算需要几段。"""
+        days = self._chunk_days(dataset, freq, backfill, source)
         n = 0
         for a, b in ranges:
             if a > b:
@@ -451,21 +744,39 @@ class SyncService:
 
     def _run_range(self, task: _Task, source: str, sym, dataset, freq, a, b, backfill) -> None:
         """消费者用自己这个源取一个缺口区间;取不了就放回队列,由别的源来领。"""
-        name = self._source_dataset(dataset, freq)
-        days = self._sources.span_days_for(name, source, freq=freq, bulk=backfill)
-        if days is None:
-            days = _DAILY_CHUNK_DAYS if freq is None else _MINUTE_CHUNK_DAYS
-        chunks = list(_chunks_desc(a, b, days) if backfill else _chunks(a, b, days))
-        for s, e in chunks:
+        # 边取边按是否有用户任务决定段长,好在让路点插入
+        cur_lo, cur_hi = a, b
+        while cur_lo <= cur_hi:
             if self._stop_requested(task):
                 raise _Stopped
+            if backfill and self._should_yield(task, source):
+                raise _Yield
+            days = self._chunk_days(dataset, freq, backfill, source)
+            if backfill:
+                # 从最近往早:先取尾巴
+                chunk = list(_chunks_desc(cur_lo, cur_hi, days))
+                if not chunk:
+                    break
+                s, e = chunk[0]
+                rest_hi = s - timedelta(days=1)
+            else:
+                chunk = list(_chunks(cur_lo, cur_hi, days))
+                if not chunk:
+                    break
+                s, e = chunk[0]
+                rest_lo = e + timedelta(days=1)
             try:
                 self._fetch_chunk(task, source, sym, dataset, freq, s, e)
             except SourceError as exc:
                 raise _Requeue(exc) from exc
             with self._cond:
                 task.done += 1
-            if self._should_yield(task, source):
+                self._publish_obs()
+            if backfill:
+                cur_hi = rest_hi
+            else:
+                cur_lo = rest_lo
+            if backfill and self._should_yield(task, source):
                 raise _Yield
 
     def _fetch_chunk(self, task: _Task, src: str, sym, dataset, freq, s: date, e: date) -> None:

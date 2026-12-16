@@ -46,7 +46,7 @@ class BackfillStore extends ChangeNotifier {
     this.pageInterval = const Duration(seconds: 3),
   });
 
-  final KlineApi api;
+  KlineApi api;
   final Duration badgeInterval;
   final Duration pageInterval;
 
@@ -186,12 +186,10 @@ class BackfillStore extends ChangeNotifier {
           )
         else
           api.fetchBackfillFailures(offset: _page * 50),
-        api.fetchBackfillSources(),
       ]);
       if (id != _requestId || _disposed) return;
       final status = results[0] as BackfillStatus;
       final datasets = results[1] as List<DatasetProgress>;
-      final sources = results[3] as Map<String, SourceStatus>;
       final StockPage? stocks =
           _state.tab == BackfillTab.stocks ? results[2] as StockPage : null;
       final FailurePage? failures =
@@ -201,7 +199,7 @@ class BackfillStore extends ChangeNotifier {
         datasets: datasets,
         stocks: stocks,
         failures: failures,
-        sources: sources,
+        sources: _state.sources,
         tab: _state.tab,
         loading: false,
         error: null,

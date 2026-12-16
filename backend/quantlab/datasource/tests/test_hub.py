@@ -509,8 +509,18 @@ def test_status_reports_cooldown_requests_and_refusals():
     h = hub(a, b, state=state)
     h.fetch("daily_bars", **P)
     st = h.status()
-    assert st["a"] == {"cooldown_until": T0 + timedelta(minutes=30), "requests_today": 1, "refusal_count": 1}
-    assert st["b"] == {"cooldown_until": None, "requests_today": 1, "refusal_count": 0}
+    assert st["a"] == {
+        "cooldown_until": T0 + timedelta(minutes=30),
+        "requests_today": 1,
+        "refusal_count": 1,
+        "budget_remaining": None,
+    }
+    assert st["b"] == {
+        "cooldown_until": None,
+        "requests_today": 1,
+        "refusal_count": 0,
+        "budget_remaining": None,
+    }
     h.clock["t"] = T0 + timedelta(hours=1)
     assert h.status()["a"]["cooldown_until"] is None  # 冷却已结束
 

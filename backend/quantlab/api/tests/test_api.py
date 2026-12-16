@@ -416,3 +416,72 @@ def test_backfill_disabled_returns_404(env):
     finally:
         adapter.close()
         db.close()
+
+
+def test_sync_consumption_endpoints_empty_without_sync(env):
+    c, _, _ = env
+    assert c.get("/sync/queue").json() == {
+        "queued_user": 0, "queued_backfill": 0, "running": 0, "done_today": 0, "failed_today": 0,
+    }
+    assert c.get("/sync/consumers").json() == {}
+    assert c.get("/sync/activity", params={"kind": "running"}).json() == {"total": 0, "items": []}
+    assert c.get("/sync/activity", params={"kind": "bogus"}).status_code == 422
+    view = c.get("/sync/view").json()
+    assert view == {
+        "queue": {
+            "queued_user": 0, "queued_backfill": 0, "running": 0, "done_today": 0, "failed_today": 0,
+        },
+        "workers": {},
+        "queued": [],
+        "queued_total": 0,
+        "running": [],
+        "recent": [],
+        "failed": [],
+    }
+
+
+def test_sync_consumption_endpoints_with_sync(env):
+    from quantlab.db import UNKNOWN_SOURCE
+    from quantlab.datasource import DataSources
+    from quantlab.sync import SyncService
+
+    db = Database(":memory:")
+    src = FakeSource(stocks=list(STOCKS), daily={SYM: make_daily()})
+    settings = Settings(retries=0, request_interval=0, max_fetch_requests=1000)
+    sources = DataSources(settings, plugins=[src], now=lambda: CLOCK, state=db)
+    sync = SyncService(db, sources, settings, unknown_source=UNKNOWN_SOURCE)
+    adapter = Adapter(db, settings, sources=sources, sync=sync, now=lambda: CLOCK)
+    c = TestClient(create_app(adapter, sync=sync))
+    try:
+        q = c.get("/sync/queue").json()
+        assert set(q) == {"queued_user", "queued_backfill", "running", "done_today", "failed_today"}
+        cons = c.get("/sync/consumers").json()
+        assert src.name in cons
+        assert set(cons[src.name]) == {
+            "state", "cooldown_until", "requests_today", "budget_remaining", "claimable", "current",
+        }
+        r = c.get("/bars/daily", params={
+            "symbol": SYM, "start": "2024-01-02", "end": "2024-01-31", "fetch": "wait",
+        })
+        assert r.status_code == 200
+        recent = c.get("/sync/activity", params={"kind": "recent"}).json()
+        assert recent["total"] >= 1
+        item = recent["items"][0]
+        assert set(item) >= {
+            "id", "source", "priority", "dataset", "symbol", "start", "end",
+            "state", "error", "elapsed_seconds", "at",
+        }
+        assert item["state"] == "done"
+        assert c.get("/sync/queue").json()["done_today"] >= 1
+        view = c.get("/sync/view").json()
+        assert set(view) == {
+            "queue", "workers", "queued", "queued_total", "running", "recent", "failed",
+        }
+        assert src.name in view["workers"]
+        assert view["queued_total"] == 0 and view["queued"] == []
+        assert any(i["id"] == item["id"] and i["state"] == "done" for i in view["recent"])
+    finally:
+        adapter.close()
+        sync.close()
+        sources.close()
+        db.close()
