@@ -25,7 +25,7 @@ class FakeSource:
         Capability("trade_calendar"),
         Capability("daily_bars", max_bars=261, bulk_bars=2610),
         Capability("daily_status", max_bars=261, bulk_bars=2610),
-        Capability("minute_bars", freqs=(5, 15, 30, 60), max_bars=960),
+        Capability("minute_bars", freqs=(5,), max_bars=960),
         Capability("adj_factors"),
     ]
     # 测试里不限速不重试;需要时由 Settings 显式配置

@@ -12,6 +12,7 @@ from quantlab.db.datasets import DATASET_SPECS, RANGE, SNAPSHOT, DatasetSpec, ge
 from quantlab.db.errors import DbError, InvalidAdjustError, InvalidDatasetError
 from quantlab.db.units import UNIT_STATES, StockProgress, UnitInfo
 from quantlab.models import (
+    MINUTE_BAR_COLUMNS,
     MINUTE_FREQS,
     InvalidFreqError,
     StockInfo,
@@ -130,6 +131,32 @@ def _check_freq(freq: int) -> None:
 def _valid_price_rows(df: pd.DataFrame) -> pd.DataFrame:
     ok = df[_PRICE_COLS].notna().all(axis=1) & (df["close"] > 0) & (df["high"] >= df["low"])
     return df[ok]
+
+
+def _aggregate_minute(bars: pd.DataFrame, freq: int) -> pd.DataFrame:
+    """5 分钟 bar 合成 freq 分钟(15/30/60):按交易日分组、每组 freq//5 根,
+    组内不足的丢弃(数据有洞时对应合成根缺失,不凑半个组)。
+    bar_time 取组内最后一根,开=首根开、收=末根收、高=最大值、低=最小值、量额=求和。"""
+    if bars.empty:
+        return pd.DataFrame(columns=MINUTE_BAR_COLUMNS)
+    k = freq // 5
+    day = bars["bar_time"].dt.normalize()
+    pos = bars.groupby(day, sort=False).cumcount() // k
+    g = bars.groupby([day, pos])
+    out = g.agg(
+        bar_time=("bar_time", "max"),
+        open=("open", "first"),
+        high=("high", "max"),
+        low=("low", "min"),
+        close=("close", "last"),
+        volume=("volume", "sum"),
+        amount=("amount", "sum"),
+    )
+    out["_n"] = g.size()
+    out = out[out["_n"] == k].drop(columns="_n").reset_index(drop=True)
+    out.insert(0, "symbol", bars["symbol"].iloc[0])
+    out.insert(1, "freq", freq)
+    return out.sort_values("bar_time").reset_index(drop=True)
 
 
 class Database:
@@ -911,19 +938,36 @@ class Database:
         _check_adjust(adjust)
         _check_freq(freq)
         sym = normalize_symbol(symbol)
+        if freq == 5:
+            with self._lock:
+                raw = self._con.execute(
+                    """SELECT symbol, freq, bar_time, open, high, low, close, volume, amount
+                       FROM minute_bars
+                       WHERE symbol = ? AND freq = ? AND CAST(bar_time AS DATE) BETWEEN ? AND ?
+                       ORDER BY bar_time LIMIT ? OFFSET ?""",
+                    [
+                        sym,
+                        freq,
+                        _as_date(start),
+                        _as_date(end),
+                        _NO_LIMIT if limit is None else limit,
+                        offset,
+                    ],
+                ).df()
+            return validate_minute_bars(
+                self._adjust(sym, validate_minute_bars(raw), "bar_time", adjust)
+            )
+        # 15/30/60:由 5 分钟合成(先合成、后复权、再分页)
         with self._lock:
             raw = self._con.execute(
                 """SELECT symbol, freq, bar_time, open, high, low, close, volume, amount
                    FROM minute_bars
-                   WHERE symbol = ? AND freq = ? AND CAST(bar_time AS DATE) BETWEEN ? AND ?
-                   ORDER BY bar_time LIMIT ? OFFSET ?""",
-                [
-                    sym,
-                    freq,
-                    _as_date(start),
-                    _as_date(end),
-                    _NO_LIMIT if limit is None else limit,
-                    offset,
-                ],
+                   WHERE symbol = ? AND freq = 5 AND CAST(bar_time AS DATE) BETWEEN ? AND ?
+                   ORDER BY bar_time""",
+                [sym, _as_date(start), _as_date(end)],
             ).df()
-        return validate_minute_bars(self._adjust(sym, validate_minute_bars(raw), "bar_time", adjust))
+        bars = _aggregate_minute(validate_minute_bars(raw), freq)
+        bars = self._adjust(sym, bars, "bar_time", adjust)
+        if limit is not None or offset:
+            bars = bars.iloc[offset : offset + (_NO_LIMIT if limit is None else limit)]
+        return validate_minute_bars(bars.reset_index(drop=True))

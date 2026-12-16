@@ -89,7 +89,7 @@ DATASET_SPECS: tuple[DatasetSpec, ...] = (
             "pcf_ttm": "滚动市现率",
         },
     ),
-    *(_minute(f) for f in (5, 15, 30, 60)),
+    _minute(5),
     DatasetSpec(
         name="adj_factors",
         desc="后复权因子(按股票整体替换,不同来源口径不同,不拼接)",

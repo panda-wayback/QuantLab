@@ -195,20 +195,22 @@ def test_invalid_adjust_checked_before_network(env):
 
 def test_minute_per_freq_fetch_adjust_and_paging(env):
     ad, src, db, _ = env
-    src.minute = {
-        (SYM, 5): minute_df(freq=5),
-        (SYM, 15): minute_df(freq=15, days=("2024-01-02",)),
-    }
+    src.minute = {(SYM, 5): minute_df(freq=5)}
     out = ad.get_minute_bars(SYM, 5, date(2024, 1, 1), date(2024, 1, 20))
     assert list(out.columns) == MINUTE_BAR_COLUMNS and len(out) == 6
-    assert len(ad.get_minute_bars(SYM, 15, date(2024, 1, 1), date(2024, 1, 20))) == 3
-    assert [c[2] for c in src.calls_of("fetch_minute_bars")] == [5, 15]  # 两个周期各取一次
+    # 15/30/60 由 5 分钟合成:不新增取数请求
+    m15 = ad.get_minute_bars(SYM, 15, date(2024, 1, 1), date(2024, 1, 20))
+    assert len(m15) == 2 and m15["freq"].unique().tolist() == [15]
+    m30 = ad.get_minute_bars(SYM, 30, date(2024, 1, 1), date(2024, 1, 20))
+    assert m30.empty  # 每天 3 根凑不满 6 根一组
+    assert [c[2] for c in src.calls_of("fetch_minute_bars")] == [5]  # 只取 5 分钟一次
     ad.get_minute_bars(SYM, 5, date(2024, 1, 1), date(2024, 1, 20))
-    assert len(src.calls_of("fetch_minute_bars")) == 2
+    assert len(src.calls_of("fetch_minute_bars")) == 1
+    # 5 分钟分页仍可用
     page1 = ad.get_minute_bars(SYM, 5, date(2024, 1, 1), date(2024, 1, 20), limit=4)
     page2 = ad.get_minute_bars(SYM, 5, date(2024, 1, 1), date(2024, 1, 20), limit=4, offset=4)
     pd.testing.assert_frame_equal(pd.concat([page1, page2], ignore_index=True), out)
-    assert len(src.calls_of("fetch_minute_bars")) == 2
+    assert len(src.calls_of("fetch_minute_bars")) == 1
 
 
 def test_minute_adjust_uses_trade_day_factor(env):

@@ -205,6 +205,18 @@ def test_span_days_for_returns_that_source_own_limit():
     assert h.span_days_for("daily_bars", "不存在") is None
 
 
+def test_source_names_and_capability_queries():
+    a = Plugin("a", [Capability("minute_bars", freqs=(5,), max_bars=960)])
+    b = Plugin("b", [Capability("daily_bars", max_bars=100)])
+    h = hub(a, b)
+    assert h.source_names() == ["a", "b"]
+    assert h.capable_sources("minute_bars", freq=5, start=date(2024, 1, 1), end=date(2024, 2, 1)) == ["a"]
+    assert h.can_cover("minute_bars", "a", freq=5, start=date(2024, 1, 1), end=date(2024, 2, 1)) is True
+    assert h.can_cover("minute_bars", "b", freq=5, start=date(2024, 1, 1), end=date(2024, 2, 1)) is False
+    assert h.can_cover("daily_bars", "不存在", symbol="s", start=date(2024, 1, 1), end=date(2024, 2, 1)) is False
+    assert h.capable_sources("adj_factors", symbol="s") == []
+
+
 # ---- 换源 ----
 
 

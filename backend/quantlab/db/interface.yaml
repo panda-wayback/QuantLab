@@ -45,7 +45,7 @@ input:
     type: 无参数
     desc: 获取股票列表最近一次保存的时间。
   - name: Database.missing_ranges(symbol, dataset, start, end)
-    type: "symbol: str;dataset: 'daily'|'daily_status'|'minute_5'|'minute_15'|'minute_30'|'minute_60';start: date;end: date"
+    type: "symbol: str;dataset: 'daily'|'daily_status'|'minute_5';start: date;end: date"
     desc: 查询 [start, end] 闭区间内还没有获取过的日期范围。
   - name: Database.mark_covered(symbol, dataset, start, end, source=None)
     type: "symbol: str;dataset: 同 missing_ranges;start: date;end: date;source: str|None(提供这段数据的数据源名字)"
@@ -58,7 +58,7 @@ input:
     desc: 保存不复权日 K,并记录来源与更新时间。
   - name: Database.save_minute_bars(df, source=None)
     type: "df: pandas.DataFrame,格式同 quantlab.models.validate_minute_bars 的输入;source: 同 save_daily_bars"
-    desc: 保存不复权分钟 K,并记录来源与更新时间。
+    desc: 保存不复权分钟 K,并记录来源与更新时间;实际只写 freq=5(15/30/60 由查询合成,不落库)。
   - name: Database.save_adj_factors(symbol, df, source=None)
     type: "symbol: str;df: pandas.DataFrame,格式同 quantlab.models.validate_adj_factors 的输入;source: str|None(提供因子的数据源名字)"
     desc: 用 df 整体替换该股票的复权因子,并记下来源。
@@ -70,7 +70,7 @@ input:
     desc: 查询 [start, end] 闭区间内的日 K。
   - name: Database.query_minute_bars(symbol, freq, start, end, adjust='none', limit=None, offset=0)
     type: "symbol: str;freq: int(5/15/30/60);start: date;end: date(按交易日,闭区间);adjust: 同 query_daily_bars;limit: int|None;offset: int"
-    desc: 查询区间内的分钟 K,可分页。
+    desc: 查询区间内的分钟 K,可分页;freq 为 15/30/60 时由 5 分钟合成(库里只存 5 分钟)。
   - name: Database.save_trade_calendar(df, source=None)
     type: "df: pandas.DataFrame,格式同 quantlab.models.validate_trade_calendar 的输入;source: str|None"
     desc: 用 df 整体替换交易日历,并记录快照(获取时间与来源)。
@@ -146,7 +146,7 @@ output:
     desc: 当日请求数;没有记录为 0。
   - name: Database.datasets
     type: "list[quantlab.db.DatasetSpec]"
-    desc: "每项含 name、desc、key(\"symbol\" 按股票记录 / \"\" 全市场一份)、coverage(\"range\" 区间型 / \"snapshot\" 快照型)、time_field、single_source(整体只来自单一来源)、ttl_days(快照有效天数,None 为不过期)、fields(字段名到含义)。已登记:stock_list、trade_calendar、daily、daily_status、minute_5/15/30/60、adj_factors。"
+    desc: "每项含 name、desc、key(\"symbol\" 按股票记录 / \"\" 全市场一份)、coverage(\"range\" 区间型 / \"snapshot\" 快照型)、time_field、single_source(整体只来自单一来源)、ttl_days(快照有效天数,None 为不过期)、fields(字段名到含义)。已登记:stock_list、trade_calendar、daily、daily_status、minute_5、adj_factors。"
   - name: Database.mark_snapshot
     type: None
     desc: 无返回值。
@@ -224,7 +224,7 @@ contract:
   - 保存是幂等的:股票按 symbol、日 K 按 (symbol, trade_date)、分钟 K 按 (symbol, freq, bar_time) 去重,重复保存同一数据不产生重复行;每条数据记录来源与写入时间(北京时间)。
   - 一个键只存一行,不同来源不并存:同一来源重复保存以后保存的为准;库内该行已有来源且与本次不同时不覆盖(不计入返回的行数);库内该行没有来源记录(旧库或保存时未给来源)时可被覆盖并记上本次来源。打开缺少来源列的旧数据库时自动补上。
   - 数据源状态(冷却结束时间、被拒绝次数、每日请求数)按数据源名字保存,满足 quantlab.datasource 的状态存储约定,重启后保留;超过 60 天的每日请求数记录在写入时清理。
-  - 数据集在登记里声明覆盖类型。区间型(daily、daily_status、minute_*)用 missing_ranges / mark_covered 记录已获取的时间段;快照型(stock_list、trade_calendar、adj_factors)用 mark_snapshot / snapshot_info / snapshot_stale 记录最近一次获取。save_stocks、save_adj_factors 保存时自动记录快照。stock_list 的有效天数为 1 天。旧库的股票列表更新时间自动迁入。
+  - 数据集在登记里声明覆盖类型。区间型(daily、daily_status、minute_5)用 missing_ranges / mark_covered 记录已获取的时间段;快照型(stock_list、trade_calendar、adj_factors)用 mark_snapshot / snapshot_info / snapshot_stale 记录最近一次获取。save_stocks、save_adj_factors 保存时自动记录快照。stock_list 的有效天数为 1 天。旧库的股票列表更新时间自动迁入。
   - missing_ranges、covered_ranges、mark_covered 的 dataset 只接受区间型数据集;mark_snapshot、snapshot_info、snapshot_stale 的 dataset 只接受快照型数据集;否则抛 InvalidDatasetError。
   - save_stocks 对已有股票更新名称、状态等字段;新数据中缺失的上市日期、退市日期不覆盖已有值;新数据中没有的股票保留。
   - save_daily_bars、save_minute_bars 先按 quantlab.models 校验;开盘、最高、最低、收盘有空值、收盘价不大于 0、最高价低于最低价的行被丢弃,不存入。
@@ -232,9 +232,10 @@ contract:
   - 复权因子 factor(d) 取 ex_date 不晚于 d 的最后一个因子,没有则为 1;分钟 K 用其所在日期(bar_time 的日期)的因子。
   - adjust='none' 返回库内原始价;adjust='hfq' 的开高低收为原始价乘 factor(d);adjust='qfq' 的开高低收为原始价乘 factor(d) 再除以该股票最新(最后一个)因子;没有复权因子时三种结果相同。
   - 只调整开盘、最高、最低、收盘,结果保留 4 位小数;成交量、成交额、换手率不调整。
+  - 分钟 K 只存 5 分钟(freq=5);freq 为 15/30/60 的查询由 5 分钟合成:按交易日分组、每组 freq//5 根连续 5 分钟 bar,组内不足的丢弃(数据有洞时该合成根缺失,不凑半个组);合成根 bar_time 取组内最后一根,开=组内首根开、收=末根收、高=最大值、低=最小值、量与额=求和。合成后再复权、再分页(limit/offset 作用于合成结果)。旧库里已有的 15/30/60 数据行不被读取、不迁移。
   - missing_ranges 以 mark_covered 记录的范围为准,不看区间内有没有数据行;相邻或重叠的已获取范围视为连续。
   - 已获取范围按来源分别保留:相邻且来源相同的范围合并,来源不同的不合并;后记录的范围覆盖与它重叠的部分(重叠部分的来源以最后一次为准)。已有数据库的 coverage 表缺少来源列时,打开时自动补上,旧记录来源为 None。
-  - 已获取范围按 (股票, dataset) 分别记录;日 K 与各周期分钟 K 互不影响。
+  - 已获取范围按 (股票, dataset) 分别记录;日 K 与分钟 K(只有 minute_5)互不影响。
   - 查询时 symbol 接受任意可识别写法;返回数据中的 symbol 为标准格式。
   - query_* 的区间为闭区间;start 晚于 end 或股票没有数据时返回空表,不报错;分钟 K 的 limit、offset 作用于按时间升序排列后的结果。
 depends:
@@ -258,12 +259,12 @@ tests:
   - Database(不存在的路径,含父目录) → 自动创建;close 后重新 Database(同路径) → 已保存数据仍在。
   - Database(被其它进程占用的文件路径) → 抛 DbError。
   - save_stocks(重复数据) → 不产生重复行,缺失字段不覆盖旧值,新数据没有的股票保留;list_stocks(各过滤与分页参数) → 结果正确;get_stock(不存在的 symbol) → None;stocks_updated_at → 保存前 None、保存后为保存时间。
-  - mark_covered(区间) 后 missing_ranges → 只返回未覆盖部分,相邻/重叠且同源的范围合并;covered_ranges → 返回各段来源,重叠以最后一次为准;打开缺来源列的旧库 → 自动升级且旧记录保留;已标记但无数据行的区间 → 不算缺失;daily 与各分钟周期 → 互不影响;start 晚于 end → 空列表。
+  - mark_covered(区间) 后 missing_ranges → 只返回未覆盖部分,相邻/重叠且同源的范围合并;covered_ranges → 返回各段来源,重叠以最后一次为准;打开缺来源列的旧库 → 自动升级且旧记录保留;已标记但无数据行的区间 → 不算缺失;daily 与 minute_5 → 互不影响;start 晚于 end → 空列表。
   - 同一键先以来源 a、再以来源 b 保存 → 值与来源仍为 a,返回行数不含这些行;同一来源重复保存 → 以最后一次为准;无来源的旧行 → 可被带来源的保存覆盖。
   - save_source_state 后 load_source_state → 读回一致且可覆盖;add_source_requests → 按源与日累计并返回累计值;close 后重开 → 状态保留。
   - save_stocks 后 snapshot_info("stock_list") → 有记录且与 stocks_updated_at 一致;snapshot_stale → 未获取或超有效期为 True,有效期内为 False;adj_factors 快照 → 按股票分别记录;adj_factor_source(有因子无来源 / 无因子) → "unknown" / None;快照型与区间型 dataset 传错方法 → InvalidDatasetError;datasets() → 含全部已登记数据集且 fields 非空;旧库 meta 迁移 → 股票更新时间进入快照。
   - save_daily_bars(同日期重复数据) → 以最后一次为准;含无效行(收盘价 0 / 最高低于最低 / 开盘为空) → 丢弃且返回行数不含它们;query_daily_bars → 按日期升序、闭区间、空区间返回只有列定义的空表。
-  - save_minute_bars / query_minute_bars → 行为同 daily;limit/offset 分页结果拼接 → 等于不分页结果。
+  - save_minute_bars / query_minute_bars → 行为同 daily;limit/offset 分页结果拼接 → 等于不分页结果;freq 15/30/60 → 由 5 分钟合成(开首根、收末根、高低极值、量额求和、时间戳取末根、部分组丢弃、合成后复权与分页)。
   - save_adj_factors 后 query_daily_bars(none/qfq/hfq) → hfq 等于原始价乘当日因子,qfq 等于 hfq 除以最新因子,最新价的 qfq 等于原始价;分钟 K 用所在日期的因子。
   - 没有复权因子的股票 → none/qfq/hfq 结果相同。
   - save_adj_factors(新数据) → 整体替换,行数等于最新一次。

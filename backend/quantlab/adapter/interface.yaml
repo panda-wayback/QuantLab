@@ -16,13 +16,13 @@ input:
     desc: 查询日 K,闭区间;start 缺省为上市日(无上市日期时为 settings.history_start),end 缺省为最近已收盘交易日。阻塞到补齐再返回,等同 read_daily_bars(fetch='wait').bars,供脚本与测试使用。
   - name: Adapter.get_minute_bars(symbol, freq, start=None, end=None, adjust='none', limit=None, offset=0)
     type: "symbol: str;freq: int(5/15/30/60);start: date|None;end: date|None;adjust: 同 get_daily_bars;limit: int|None;offset: int"
-    desc: 查询分钟 K(按交易日,闭区间,可分页);start 缺省为 settings.minute_history_start 与上市日中较晚的一个,end 缺省为最近已收盘交易日。
+    desc: 查询分钟 K(按交易日,闭区间,可分页);freq 为 15/30/60 时由 5 分钟合成;start 缺省为 settings.minute_history_start 与上市日中较晚的一个,end 缺省为最近已收盘交易日。
   - name: Adapter.read_daily_bars(symbol, start=None, end=None, adjust='none', fetch='background')
     type: "参数同 get_daily_bars;fetch: 'none'(只读本地,不访问网络、不提交下载)|'background'(立即返回本地已有的,缺的部分提交后台下载)|'wait'(阻塞到补齐再返回)"
     desc: 读取日 K 并报告缺失与下载任务。
   - name: Adapter.read_minute_bars(symbol, freq, start=None, end=None, adjust='none', limit=None, offset=0, fetch='background')
     type: "参数同 get_minute_bars,另加 fetch(含义同 read_daily_bars)"
-    desc: 读取分钟 K 并报告缺失与下载任务。
+    desc: 读取分钟 K 并报告缺失与下载任务;缺口与下载任务一律按 5 分钟(minute_5)计算,15/30/60 由查询时合成。
   - name: Adapter.get_task(task_id)
     type: "task_id: int"
     desc: 查询后台下载任务(只含用户查看产生的任务,不含后台补全任务)。
@@ -68,9 +68,9 @@ contract:
   - 范围上限:fetch 为 'background' 或 'wait' 时,数据库缺的部分需要向数据源发出的请求数超过 settings.max_fetch_requests(默认 16)时抛 RangeTooLargeError,不访问数据源、不创建任务;'none' 不检查。分段规则见 quantlab.sync。
   - missing 的判断以已获取范围为准;下载失败的区间保持缺失,再次读取(background)会重新提交。
   - 所有候选数据源都被拒绝或处于冷却期时抛 SourceError(信息含「已暂停请求,约 HH:MM 后再试」),不访问网络;数据库已有的数据照常返回。
-  - 同一只股票的同一种数据被同时查询时只下载一次(后台只有一个下载执行者,后到的任务开始时缺口已补上);多线程调用安全。
+  - 同一只股票的同一种数据被同时查询时只下载一次(后台任务去重,后到的任务开始时缺口已补上);多线程调用安全。
   - freq、adjust、symbol 的合法性在访问网络之前检查。
-  - 取到的数据一律为不复权价,停牌日没有数据行,单位同 quantlab.models 约定;不含北交所;分钟 K 只有 5/15/30/60 周期。
+  - 取到的数据一律为不复权价,停牌日没有数据行,单位同 quantlab.models 约定;不含北交所;分钟 K 只有 5/15/30/60 周期;只向数据源取 5 分钟,15/30/60 由 db 查询时合成,缺口判断以 5 分钟的已获取范围为准。
   - 本 Module 不认识任何具体数据源,也不导入数据源 SDK;使用哪些源、顺序如何只由配置决定。
 depends:
   - backend/quantlab/db
@@ -99,7 +99,7 @@ tests:
   - 区间内含停牌日(无数据行) → 不重复取数;数据源返回空表 → 记为已获取且不重复取数。
   - end 缺省/晚于最近收盘日,注入 now 在 close_hour 前后 → 分别截到昨天/今天;start 早于上市日 → 截到上市日;start 晚于 end → 返回空表且不取数。
   - 补取日 K/分钟 K → 同时取并保存复权因子;none/qfq/hfq 结果正确,最新价 qfq 等于原始价。
-  - 分钟 K 按 freq 分别取数与记录,分页结果正确;freq 非法 → 抛 InvalidFreqError 且不取数。
+  - 分钟 K 各 freq(5/15/30/60)只向数据源取 5 分钟一次,15/30/60 由 db 合成返回,分页结果正确;freq 非法 → 抛 InvalidFreqError 且不取数。
   - 无股票列表 → 自动取数保存;列表超过 1 天 → 再次查询触发更新;更新失败且有旧列表 → 继续用旧列表;无旧列表且取数失败 → 抛 SourceError。
   - 股票不在列表、北交所代码 → 抛 StockNotFoundError;代码写法非法 → 抛 InvalidSymbolError;任意写法 → 结果相同。
   - 数据源前两次失败第三次成功 → retries 足够则成功、不足则抛 SourceError;请求间隔与重试等待时长 → 遵循 settings 配置。

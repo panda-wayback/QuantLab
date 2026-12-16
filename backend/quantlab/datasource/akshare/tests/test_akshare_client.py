@@ -140,8 +140,8 @@ def test_capabilities_and_limits():
     assert any(c.dataset == "trade_calendar" for c in src.capabilities)
     assert not any(c.dataset == "daily_status" for c in src.capabilities)
     assert any(c.dataset == "adj_factors" for c in src.capabilities)
-    minute = {c.freqs: c.recent_days for c in src.capabilities if c.dataset == "minute_bars"}
-    assert minute == {(5,): 50, (15,): 160, (30,): 330, (60,): 650}
+    minute = [c for c in src.capabilities if c.dataset == "minute_bars"]
+    assert len(minute) == 1 and minute[0].freqs == (5,) and minute[0].recent_days == 50
     assert not any(c.dataset == "stock_list" for c in src.capabilities)
     lim = src.limits
     assert (lim.request_interval, lim.request_jitter, lim.retries, lim.retry_wait) == (2.0, 1.0, 2, 5.0)

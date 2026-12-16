@@ -408,8 +408,7 @@ def test_plugin_declares_capabilities_and_limits():
     assert caps["daily_status"].max_bars == 250 and caps["daily_status"].since == date(1990, 12, 19)
     assert caps["daily_bars"].max_bars == 250 and caps["daily_bars"].since == date(1990, 12, 19)
     assert caps["daily_bars"].span_days() == 350
-    assert [caps["minute_bars"].span_days(f) for f in (5, 15, 30, 60)] == [5, 15, 31, 62]
-    assert caps["minute_bars"].freqs == (5, 15, 30, 60)
+    assert caps["minute_bars"].freqs == (5,)
     assert caps["minute_bars"].since == date(2020, 1, 2) and caps["minute_bars"].max_bars == 250
     lim = src.limits
     assert (lim.request_interval, lim.request_jitter, lim.retries, lim.retry_wait) == (2.0, 1.0, 2, 5.0)

@@ -357,3 +357,69 @@ def test_failed_source_is_excluded_and_chunks_recomputed_for_backup():
         svc.close()
         db.close()
 
+
+# ---- 每个数据源一个消费者:空闲时领自己能做的任务,失败放回队列 ----
+
+
+def test_two_sources_consume_tasks_in_parallel():
+    """两个源各自一个消费者:两个日 K 任务同时被两个源领走并行执行。"""
+    svc, db, main, backup = make_two(
+        [Capability("daily_bars", max_bars=261)],
+        [Capability("daily_bars", max_bars=261)],
+    )
+    main.delay = backup.delay = 0.2
+    try:
+        a = svc.submit("600000.SH", "daily", date(2024, 1, 1), date(2024, 1, 31))
+        b = svc.submit("600001.SH", "daily", date(2024, 1, 1), date(2024, 1, 31))
+        svc.wait(a.id, timeout=5)
+        svc.wait(b.id, timeout=5)
+        assert len(main.calls_of("fetch_daily_bars")) == 1
+        assert len(backup.calls_of("fetch_daily_bars")) == 1
+        # 两次请求的时间区间有重叠(不是前后串行)
+        (m0, m1) = (main.call_times[0], main.call_times[0] + 0.2)
+        (b0, b1) = (backup.call_times[0], backup.call_times[0] + 0.2)
+        assert m0 < b1 and b0 < m1
+    finally:
+        svc.close()
+        db.close()
+
+
+def test_same_source_tasks_stay_serial():
+    """同一个源只有一个消费者:两个只能由它做的任务仍然串行。"""
+    svc, db, main, backup = make_two(
+        [Capability("minute_bars", freqs=(5,), max_bars=960), Capability("adj_factors")],
+        [Capability("daily_bars", max_bars=261)],
+    )
+    main.delay = 0.15
+    try:
+        a = svc.submit("600000.SH", "minute_5", date(2024, 1, 1), date(2024, 1, 15), freq=5)
+        b = svc.submit("600001.SH", "minute_5", date(2024, 1, 1), date(2024, 1, 15), freq=5)
+        svc.wait(a.id, timeout=5)
+        svc.wait(b.id, timeout=5)
+        times = [t for c, t in zip(main.calls, main.call_times) if c[0] == "fetch_minute_bars"]
+        assert len(times) == 2
+        # 同一个源同一时刻只有一个请求在途:相邻两次分钟 K 取数至少隔一个 delay
+        assert times[1] - times[0] >= 0.13
+    finally:
+        svc.close()
+        db.close()
+
+
+def test_backup_can_pick_up_task_after_primary_fails_without_touching_primary_again():
+    """主源取数失败后任务放回队列,备用源领走;主源不会再被同一任务重复访问。"""
+    svc, db, main, backup = make_two(
+        [Capability("daily_bars", max_bars=261)],
+        [Capability("daily_bars", max_bars=261)],
+    )
+    main.name = "main"
+    backup.name = "backup"
+    main.fail_next["fetch_daily_bars"] = 99
+    try:
+        t = svc.submit(SYM, "daily", date(2024, 1, 1), date(2024, 1, 31))
+        assert svc.wait(t.id, timeout=5).state == "done"
+        assert len(main.calls_of("fetch_daily_bars")) == 1
+        assert len(backup.calls_of("fetch_daily_bars")) == 1
+    finally:
+        svc.close()
+        db.close()
+

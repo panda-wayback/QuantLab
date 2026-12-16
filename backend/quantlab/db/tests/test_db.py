@@ -191,7 +191,6 @@ def test_covered_without_data_rows_is_not_missing(db):
 def test_coverage_is_per_symbol_and_dataset(db):
     db.mark_covered(SYM, "daily", d(1), d(10))
     assert db.missing_ranges(SYM, "minute_5", d(1), d(10)) == [(d(1), d(10))]
-    assert db.missing_ranges(SYM, "minute_15", d(1), d(10)) == [(d(1), d(10))]
     assert db.missing_ranges("000001.SZ", "daily", d(1), d(10)) == [(d(1), d(10))]
     assert db.missing_ranges("600000", "daily", d(1), d(10)) == []  # 写法不同,同一只股票
 
@@ -285,16 +284,28 @@ def minute_rows():
     return rows
 
 
+def full_minute_rows():
+    """每天 12 根连续的 5 分钟 bar(09:35~10:30),便于合成 15/30/60。"""
+    rows = []
+    t0 = datetime(2024, 1, 2, 9, 35)
+    for day, base in (("2024-01-02", 10.0), ("2024-01-03", 5.0)):
+        for i in range(12):
+            t = (t0 + timedelta(minutes=5 * i)).strftime("%H:%M")
+            rows.append((f"{day} {t}", base, base + 1, base - 1, base + 0.1 * i))
+    return rows
+
+
 def test_minute_save_query_and_freq_isolation(db):
     assert db.save_minute_bars(minute(minute_rows(), 5)) == 6
-    db.save_minute_bars(minute(minute_rows()[:2], 15))
     out = db.query_minute_bars(SYM, 5, d(2), d(3))
     assert list(out.columns) == MINUTE_BAR_COLUMNS
     assert len(out) == 6 and out["freq"].unique().tolist() == [5]
     assert out["bar_time"].is_monotonic_increasing
-    assert len(db.query_minute_bars(SYM, 15, d(2), d(3))) == 2
     assert len(db.query_minute_bars(SYM, 5, d(3), d(3))) == 3  # 按交易日取闭区间
+    # 15/30/60 由 5 分钟合成:minute_rows 每天 3 根 → 15 分钟每天 1 组,30/60 凑不满一组
+    assert len(db.query_minute_bars(SYM, 15, d(2), d(3))) == 2
     assert db.query_minute_bars(SYM, 30, d(2), d(3)).empty
+    assert db.query_minute_bars(SYM, 60, d(2), d(3)).empty
 
 
 def test_minute_paging_concatenates_to_full(db):
@@ -323,6 +334,66 @@ def test_minute_invalid_freq(db):
         db.query_minute_bars(SYM, 1, d(1), d(31))
     with pytest.raises(InvalidFreqError):
         db.save_minute_bars(minute(minute_rows(), 1))
+
+
+# ---- 15/30/60 由 5 分钟合成 ----
+
+
+def test_minute_aggregate_ohlcv(db):
+    db.save_minute_bars(minute(full_minute_rows(), 5))
+    m15 = db.query_minute_bars(SYM, 15, d(2), d(3))
+    assert list(m15.columns) == MINUTE_BAR_COLUMNS
+    assert len(m15) == 8  # 每天 12 根 → 4 组,两天 8 组
+    assert m15["freq"].unique().tolist() == [15]
+    day1 = m15["bar_time"].dt.date == d(2)
+    # 第一组(09:35/09:40/09:45):开=10,收=10.2,高=11,低=9,量=1500
+    r = m15.loc[day1].iloc[0]
+    assert (r["open"], r["close"], r["high"], r["low"], r["volume"]) == (10.0, 10.2, 11.0, 9.0, 1500.0)
+    # 时间戳取组内最后一根
+    assert m15.loc[day1, "bar_time"].dt.strftime("%H:%M").tolist() == ["09:45", "10:00", "10:15", "10:30"]
+
+
+def test_minute_aggregate_partial_group_dropped(db):
+    rows = full_minute_rows()
+    del rows[2]  # 第一组缺一根 → 09:35/09:40 两根,不足 3 根,该组整组丢弃
+    db.save_minute_bars(minute(rows, 5))
+    m15 = db.query_minute_bars(SYM, 15, d(2), d(3))
+    day1 = m15["bar_time"].dt.date == d(2)
+    assert len(m15) == 7  # 第一天 3 组(缺根组丢弃),第二天 4 组
+    # 丢的是 09:35/09:40 两根那组;剩余连续组最后一根为 09:50、10:05、10:20
+    assert m15.loc[day1, "bar_time"].dt.strftime("%H:%M").tolist() == ["09:50", "10:05", "10:20"]
+
+
+def test_minute_aggregate_30_60_and_paging(db):
+    db.save_minute_bars(minute(full_minute_rows(), 5))
+    m30 = db.query_minute_bars(SYM, 30, d(2), d(3))
+    assert len(m30) == 4 and m30["freq"].unique().tolist() == [30]
+    r = m30.loc[m30["bar_time"].dt.date == d(2)].iloc[0]
+    assert (r["open"], r["close"], r["high"], r["low"], r["volume"]) == (10.0, 10.5, 11.0, 9.0, 3000.0)
+    m60 = db.query_minute_bars(SYM, 60, d(2), d(3))
+    assert len(m60) == 2
+    r = m60.loc[m60["bar_time"].dt.date == d(2)].iloc[0]
+    assert (r["open"], r["close"], r["high"], r["low"], r["volume"]) == (10.0, 11.1, 11.0, 9.0, 6000.0)
+    # 分页作用于合成结果
+    parts = [db.query_minute_bars(SYM, 15, d(2), d(3), limit=3, offset=i * 3) for i in range(3)]
+    full = db.query_minute_bars(SYM, 15, d(2), d(3))
+    pd.testing.assert_frame_equal(pd.concat(parts, ignore_index=True), full)
+
+
+def test_minute_aggregate_adjust_after_aggregation(db):
+    db.save_minute_bars(minute(full_minute_rows(), 5))
+    db.save_adj_factors(SYM, factors([("2024-01-03", 2.0)]))
+    none = db.query_minute_bars(SYM, 15, d(2), d(3), "none")
+    hfq = db.query_minute_bars(SYM, 15, d(2), d(3), "hfq")
+    qfq = db.query_minute_bars(SYM, 15, d(2), d(3), "qfq")
+    day1 = none["bar_time"].dt.date == d(2)
+    # 第一天因子未生效,后复权不变;第二天 ×2
+    assert hfq.loc[day1, "close"].tolist() == none.loc[day1, "close"].tolist()
+    assert hfq.loc[~day1, "close"].tolist() == (none.loc[~day1, "close"] * 2).round(4).tolist()
+    # 前复权:最新因子 2.0,第一天 ÷2,第二天不变
+    assert qfq.loc[day1, "close"].tolist() == (none.loc[day1, "close"] / 2).round(4).tolist()
+    assert qfq.loc[~day1, "close"].tolist() == none.loc[~day1, "close"].round(4).tolist()
+    assert hfq["volume"].tolist() == none["volume"].tolist()  # 量不调整
 
 
 # ---- 复权 ----
@@ -572,7 +643,7 @@ def test_datasets_registry(db):
     specs = {s.name: s for s in db.datasets()}
     assert set(specs) == {
         "stock_list", "trade_calendar", "daily", "daily_status",
-        "minute_5", "minute_15", "minute_30", "minute_60", "adj_factors",
+        "minute_5", "adj_factors",
     }
     assert specs["daily"].coverage == "range" and specs["daily"].time_field == "trade_date"
     assert specs["stock_list"].coverage == "snapshot" and specs["stock_list"].ttl_days == 1

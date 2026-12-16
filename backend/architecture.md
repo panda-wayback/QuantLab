@@ -8,8 +8,8 @@ flowchart TD
     ADAPTER["backend/quantlab/adapter<br/>统一取数入口:只读本地并报告缺口,缺的部分按 fetch 模式不取 / 后台下载 / 等待(已实现)"]
     BACKFILL["backend/quantlab/backfill<br/>后台补全:规划缺口、产生低优先级任务、失败重试、暂停继续、进度统计(设计中)"]
     DB["backend/quantlab/db<br/>DuckDB 读写与查询,含复权;新增补全记录与新数据集(已实现;扩展设计中)"]
-    SYNC["backend/quantlab/sync<br/>后台下载:两级优先级排队、去重、串行取数、逐段写入、进度与取消(已实现;扩展设计中)"]
-    DS["backend/quantlab/datasource<br/>数据源框架:选源换源、限速、冷却、数据源插件;新增数据集(已实现;扩展设计中)"]
+    SYNC["backend/quantlab/sync<br/>后台下载:每数据源一个消费者空闲领任务、两级优先级排队、去重、并行取数、逐段写入、进度与取消(已实现)"]
+    DS["backend/quantlab/datasource<br/>数据源框架:选源换源、限速、冷却、数据源插件;新增数据集(已实现)"]
     NET(["数据源网络服务<br/>BaoStock / 新浪 / 腾讯 / 巨潮 / 中证"])
 
     API --> ADAPTER
@@ -24,7 +24,7 @@ flowchart TD
 
 调用方(Flutter 前端、浏览器、Python 代码)从 `api` 进入;`db` 对应本地文件 `quantlab.duckdb`;数据源与各插件的细节见[datasource 架构图](quantlab/datasource/architecture.md)。两者不再画进本图以保持一层不超过 7 个节点。
 
-主链路:`api` → `adapter` / `backfill` → `sync` → `datasource` → 网络。两个入口并行进入同一个 `sync`:`adapter`(用户查看)与 `backfill`(后台补全),所以只有一个下载执行者,用户任务与补全任务在它的队列里分两级排队。
+主链路:`api` → `adapter` / `backfill` → `sync` → `datasource` → 网络。两个入口并行进入同一个 `sync`:`adapter`(用户查看)与 `backfill`(后台补全),任务在总队列里分两级排队;`sync` 为每个启用的数据源各启动一个消费者,空闲时领自己能做的任务,不同源并行、同一源串行。
 
 - 新增依赖只有 `api→backfill`、`backfill→sync`、`backfill→db`。`backfill` 不直接访问数据源,也不自己下载:它只决定「缺什么、按什么顺序」,取数一律经 `sync`。
 - `sync` 写库的方式沿用现有约定:由启动入口创建时把 `db` 作为写入器传给 `sync`,`sync` 不直接依赖 `db`;所以图上没有 `sync→db`。`backfill→db` 只读已获取记录并写补全自己的记录(失败记录、暂停开关、单元完成状态),不写行情数据。

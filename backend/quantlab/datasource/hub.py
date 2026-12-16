@@ -169,6 +169,18 @@ class DataSources:
                 return name
         return None
 
+    def source_names(self) -> list[str]:
+        """已启用的数据源名字(按加载顺序)。"""
+        return list(self._slots)
+
+    def can_cover(self, dataset: str, source: str, **params) -> bool:
+        """该源是否能够覆盖这次请求(判断规则与选源一致)。"""
+        return source in [s.name for s in self._candidates(dataset, params, None)]
+
+    def capable_sources(self, dataset: str, **params) -> list[str]:
+        """能覆盖这次请求的源名字,按该数据集的优先级顺序。"""
+        return [slot.name for slot in self._candidates(dataset, params, None)]
+
     # ------------------------------------------------------------ 取数
     def fetch(
         self,

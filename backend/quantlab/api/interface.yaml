@@ -52,7 +52,7 @@ input:
     desc: 查询日 K,闭区间;fetch=none 只读本地、不访问网络;fetch=background 立即返回本地已有的,缺的部分提交后台下载;fetch=wait 等补齐再返回;start 缺省为上市日(不早于 2005-01-01),end 缺省为最近已收盘交易日。
   - name: "GET /bars/minute"
     type: "查询参数 symbol: str(必填);freq: int(必填,5/15/30/60);start: YYYY-MM-DD(可选);end: YYYY-MM-DD(可选);adjust: 同日 K;limit: int(1~20000,默认 5000);offset: int(不小于 0,默认 0);fetch: 同日 K(默认 background)"
-    desc: 查询分钟 K,按交易日闭区间,可分页;start 缺省为 2020-01-01(或上市日,取较晚的),end 缺省为最近已收盘交易日。
+    desc: 查询分钟 K,按交易日闭区间,可分页;freq 为 15/30/60 时由 5 分钟合成(下载任务只涉及 5 分钟);start 缺省为 2020-01-01(或上市日,取较晚的),end 缺省为最近已收盘交易日。
 output:
   - name: "GET /stocks"
     type: "HTTP 200,JSON 数组,元素为 {symbol, name, exchange, list_date, delist_date, status}"
@@ -68,7 +68,7 @@ output:
     desc: bar_time 为 YYYY-MM-DD HH:MM:SS(北京时间,该根 K 线的结束时间);其余字段含义同日 K。
   - name: "GET /sync/tasks"
     type: "HTTP 200,JSON 数组,元素为 {id, symbol, dataset, start, end, state, done, total, error}"
-    desc: 下载任务,按提交先后;dataset 为 daily 或 minute_5/15/30/60;state 为 queued|running|done|failed|cancelled;done/total 为已完成/共需小段数;error 为失败原因或 null。
+    desc: 下载任务,按提交先后;dataset 为 daily、daily_status 或 minute_5(分钟数据只取 5 分钟,15/30/60 由查询时合成);state 为 queued|running|done|failed|cancelled;done/total 为已完成/共需小段数;error 为失败原因或 null。
   - name: "GET /sync/tasks/{task_id}"
     type: "HTTP 200,JSON 对象,字段同上"
     desc: 单个下载任务,不存在返回 404。

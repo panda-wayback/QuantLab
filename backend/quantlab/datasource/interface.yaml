@@ -29,6 +29,15 @@ input:
   - name: DataSources.primary(dataset)
     type: "dataset: str"
     desc: 该数据集优先级里第一个已启用的源名字;没有时为 None。
+  - name: DataSources.source_names()
+    type: 无参数
+    desc: 已启用的数据源名字列表(按加载顺序)。用于 sync 为每个数据源启动一个消费者。
+  - name: DataSources.can_cover(dataset, source, **params)
+    type: "dataset: str;source: str(源名字);params: 同 fetch 的数据集参数"
+    desc: 该源是否被启用且能力声明能覆盖这次请求(覆盖判断同选源);源不存在或未启用时为 False。
+  - name: DataSources.capable_sources(dataset, **params)
+    type: "dataset: str;params: 同 fetch 的数据集参数"
+    desc: 能覆盖这次请求的源名字列表,按该数据集的优先级顺序;没有时为 []。
   - name: DataSources.close()
     type: 无参数
     desc: 关闭所有已创建的插件(调用其 close())。
@@ -95,6 +104,7 @@ tests:
   - low_priority=True → 请求前多等 backfill_extra_interval 秒;同时有用户请求(low_priority=False)到来 → 该请求不被补全的额外等待延迟。
   - 相邻请求间隔与第 1/2 次重试等待时长 → 遵循 settings 显式配置优先于插件 Limits 的规则。
   - only 参数 → 只在指定名字的源里选。
+  - source_names() → 已启用的源名字;can_cover / capable_sources → 该源(或各源)能否覆盖这次请求,与选源判断一致,不存在的源返回 False / 不在列表里。
   - 按 settings.sources 加载插件 → 未知源名字报错;创建 DataSources 与 close() → 不要求 SDK 已安装。
   - 多线程同时调用同一个源 → 请求串行。
   - "Integration Test:默认配置加载 baostock、akshare 两个真实插件 → 不装 SDK 也能创建与关闭;假 SDK 模拟 BaoStock 被拒绝 → 日 K 与复权因子自动改用 AKShare,分钟 K 仍只走 BaoStock 并报错。"

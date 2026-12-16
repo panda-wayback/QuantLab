@@ -57,7 +57,7 @@ class BaostockClient:
         Capability("trade_calendar"),
         Capability("daily_bars", since=date(1990, 12, 19), max_bars=250, bulk_bars=10000),
         Capability("daily_status", since=date(1990, 12, 19), max_bars=250, bulk_bars=10000),
-        Capability("minute_bars", freqs=(5, 15, 30, 60), since=date(2020, 1, 2), max_bars=250),
+        Capability("minute_bars", freqs=(5,), since=date(2020, 1, 2), max_bars=250),
         Capability("adj_factors"),
     ]
     # 间隔 2 秒(+0~1 秒随机)、每分钟 30 次、每天 2000 次,约为已知上限(每天约 5 万次)的 4%;

@@ -6,7 +6,6 @@ import pandas as pd
 
 from quantlab.datasource import Capability, Limits
 from quantlab.models import (
-    MINUTE_FREQS,
     normalize_symbol,
     split_symbol,
     validate_adj_factors,
@@ -15,8 +14,8 @@ from quantlab.models import (
     validate_trade_calendar,
 )
 
-# 新浪分钟 K 只给最近 1970 根;按每天 4/8/16/48 根估算能覆盖的自然日数(取保守值)
-_MINUTE_RECENT_DAYS = {5: 50, 15: 160, 30: 330, 60: 650}
+# 新浪分钟 K 只给最近 1970 根;按每天 48 根估算能覆盖的自然日数(取保守值)
+_MINUTE_RECENT_DAYS = 50
 
 
 _CALENDAR_FUNCS = ("calendar_trade_date_hist_sina", "tool_trade_date_hist_sina")
@@ -43,12 +42,9 @@ class AkshareSource:
         Capability("trade_calendar"),
         Capability("daily_bars", max_bars=250, bulk_bars=10000),
         Capability("adj_factors"),
-        *[
-            Capability(
-                "minute_bars", freqs=(f,), recent_days=_MINUTE_RECENT_DAYS[f], max_bars=250
-            )
-            for f in MINUTE_FREQS
-        ],
+        Capability(
+            "minute_bars", freqs=(5,), recent_days=_MINUTE_RECENT_DAYS, max_bars=250
+        ),
     ]
     limits = Limits(
         request_interval=2.0,

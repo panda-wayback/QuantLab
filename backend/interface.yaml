@@ -10,7 +10,7 @@ modules:
   - path: quantlab/datasource
     function: 数据源框架:数据源插件的约定与能力声明、按配置加载插件、按能力与优先级选源并在失败时换源、每个源独立的串行请求、限速、频率预算与落盘的冷却。
   - path: quantlab/sync
-    function: 后台下载:把数据库缺的区间或快照提交为下载任务,单个执行者按两级优先级(用户、补全)排队串行向数据源取数,逐小段写入并记为已获取,可查询进度、取消与暂停补全。
+    function: 后台下载:把数据库缺的区间或快照提交为下载任务,每个数据源一个消费者,空闲时按两级优先级(用户、补全)领自己能做的任务并行取数,取数失败的源排除后任务放回队列换源,逐小段写入并记为已获取,可查询进度、取消与暂停补全。
   - path: quantlab/adapter
     function: 统一取数入口:读取只看本地数据库并报告缺失区间,缺的部分按 fetch 模式不取、后台下载或等待下载完成;返回股票列表、日 K 与分钟 K 及下载任务状态。
   - path: quantlab/backfill
@@ -33,7 +33,7 @@ output:
     desc: 可直接交给 ASGI 服务器或测试客户端使用的应用。
 contract:
   - 每个已登记 Module 的目录下有符合格式的 `interface.yaml`,上级 `modules` 中的 `function` 与其自身的 `function` 一致。
-  - 已登记 Module 之间的 `depends` 无循环依赖。读取(adapter→db)与下载(adapter→sync→datasource)分开:下载不阻塞读取。用户查看(adapter)与后台补全(backfill)共用同一个 sync 与 datasource,只有一个下载执行者。
+  - 已登记 Module 之间的 `depends` 无循环依赖。读取(adapter→db)与下载(adapter→sync→datasource)分开:下载不阻塞读取。用户查看(adapter)与后台补全(backfill)共用同一个 sync 与 datasource;sync 为每个启用的数据源各启动一个消费者,空闲时从总队列领自己能做的任务(不同源可并行,同一源串行)。
   - 只有 `quantlab/datasource` 下的插件访问各数据源 SDK(BaoStock、AKShare;腾讯经 AKShare),只有 `quantlab/db` 访问 DuckDB;其余 Module 经它们的接口取得数据。
   - 服务提供查询接口、取消下载任务与补全控制(暂停、继续、重试);数据库文件同一时间只能由一个服务进程打开。
   - build_app 与创建各 Module 时不访问网络;服务启动后才开始后台补全(settings.backfill_enabled 为 False 或 start_backfill 为 False 时不启动,不访问网络也不下载);补全的下载优先级低于用户查看。配置错误或数据库无法打开时启动失败并给出原因。

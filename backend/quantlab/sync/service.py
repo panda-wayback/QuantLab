@@ -20,7 +20,11 @@ QUEUED, RUNNING, DONE, FAILED, CANCELLED = "queued", "running", "done", "failed"
 _ACTIVE = (QUEUED, RUNNING)
 USER, BACKFILL = "user", "backfill"
 _SNAPSHOT_DATASETS = ("stock_list", "trade_calendar", "adj_factors")
-_RANGE_SOURCE = {"daily": "daily_bars", "daily_status": "daily_status"}  # 其余为 minute_bars
+_RANGE_SOURCE = {
+    "daily": "daily_bars",
+    "daily_status": "daily_status",
+    "minute_5": "minute_bars",
+}  # 分钟数据只取 5 分钟,15/30/60 由 db 查询时合成
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,7 @@ class _Task:
         self.total = total
         self.exc: Exception | None = None
         self.cancel_requested = False
+        self.excluded: set[str] = set()  # 取数失败、本任务不再使用的数据源
 
     def info(self) -> TaskInfo:
         return TaskInfo(
@@ -82,7 +87,7 @@ def _chunks_desc(start: date, end: date, days: int):
 
 
 class SyncService:
-    """后台下载:任务排队(用户、补全两级优先级)、去重、串行取数、逐段写入。"""
+    """后台下载:任务排队(用户、补全两级优先级)、去重、每个数据源一个消费者并行取数、逐段写入。"""
 
     def __init__(
         self, store, sources: DataSources, settings: Settings, unknown_source: str = "unknown"
@@ -97,7 +102,8 @@ class SyncService:
         self._paused = False
         self._next_id = 1
         self._closed = False
-        self._worker: threading.Thread | None = None
+        self._workers: list[threading.Thread] = []
+        self._busy: set[str] = set()  # 正在执行任务的源名字
 
     # ------------------------------------------------------------ 对外
     def submit(
@@ -207,8 +213,8 @@ class SyncService:
                 if t.state == RUNNING:
                     t.cancel_requested = True
             self._cond.notify_all()
-            worker = self._worker
-        if worker is not None:
+            workers = list(self._workers)
+        for worker in workers:
             worker.join(timeout=10)
 
     # ------------------------------------------------------------ 内部
@@ -217,7 +223,7 @@ class SyncService:
         self._tasks[task.id] = task
         self._queues[task.priority].append(task)
         self._trim()
-        self._ensure_worker()
+        self._ensure_workers()
         self._cond.notify_all()
         return task.info()
 
@@ -232,14 +238,14 @@ class SyncService:
 
     def _span_days(self, dataset: str, freq, bulk: bool) -> int:
         """各候选源的单次最大区间里最小的那个(保证任何一个候选源都接得住)。"""
+        name = _RANGE_SOURCE[dataset]
         if freq is None:
-            name = _RANGE_SOURCE[dataset]
             return self._sources.max_span_days(name, None, bulk) or _DAILY_CHUNK_DAYS
-        return self._sources.max_span_days("minute_bars", freq, bulk) or _MINUTE_CHUNK_DAYS
+        return self._sources.max_span_days(name, freq, bulk) or _MINUTE_CHUNK_DAYS
 
     def _source_dataset(self, dataset: str, freq) -> str:
         """区间型任务对应的数据源数据集名。"""
-        return _RANGE_SOURCE[dataset] if freq is None else "minute_bars"
+        return _RANGE_SOURCE[dataset]
 
     def _count_ranges(self, ranges, dataset, freq, backfill, excluded) -> int:
         """按当前可用的源算这些范围需要几段。"""
@@ -262,51 +268,123 @@ class SyncService:
             for i in finished[: max(0, len(finished) - _KEEP_FINISHED)]:
                 del self._tasks[i]
 
-    def _ensure_worker(self) -> None:
-        if self._worker is None or not self._worker.is_alive():
-            self._worker = threading.Thread(target=self._loop, name="quantlab-sync", daemon=True)
-            self._worker.start()
+    def _ensure_workers(self) -> None:
+        names = self._sources.source_names()
+        if len(self._workers) == len(names):
+            return
+        started = {t.name for t in self._workers}
+        for name in names:
+            thread_name = f"quantlab-sync-{name}"
+            if thread_name in started:
+                continue
+            t = threading.Thread(target=self._loop, args=(name,), name=thread_name, daemon=True)
+            t.start()
+            self._workers.append(t)
 
-    def _next_task(self) -> _Task | None:
-        """调用时持有锁:用户任务先于补全任务;用户任务最近提交的先做,补全任务按提交先后。"""
-        if self._queues[USER]:
-            return self._queues[USER].pop()
-        if self._queues[BACKFILL] and not self._paused:
-            return self._queues[BACKFILL].pop(0)
+    # ---- 每个数据源一个消费者:能做什么由数据源能力声明决定 ----
+    def _cap_query(self, task: _Task) -> tuple[str, dict]:
+        """取数时对应的(数据源数据集名, 能力判断参数)。"""
+        if task.snapshot:
+            if task.dataset == "adj_factors":
+                return task.dataset, {"symbol": task.symbol}
+            return task.dataset, {}
+        return self._source_dataset(task.dataset, task.freq), {
+            "freq": task.freq, "start": task.lo, "end": task.hi,
+        }
+
+    def _can_handle(self, task: _Task, source: str) -> bool:
+        name, params = self._cap_query(task)
+        return self._sources.can_cover(name, source, **params)
+
+    def _available_sources(self, task: _Task) -> list[str]:
+        name, params = self._cap_query(task)
+        return [s for s in self._sources.capable_sources(name, **params) if s not in task.excluded]
+
+    def _is_preferred(self, task: _Task, source: str) -> bool:
+        """在空闲且能做这个任务的源里,按优先级第一个源才有资格领它(确定性地优先主源)。"""
+        for s in self._available_sources(task):
+            if s in self._busy:
+                continue
+            return s == source
+        return False
+
+    def _next_task(self, source: str) -> _Task | None:
+        """调用时持有锁:为这个消费者领一个它空闲时能做的任务。
+        用户任务先于补全任务;用户任务最近提交的先做,补全任务按提交先后。"""
+        for task in reversed(self._queues[USER]):
+            if source in task.excluded or not self._can_handle(task, source):
+                continue
+            if not self._is_preferred(task, source):
+                continue
+            self._queues[USER].remove(task)
+            return task
+        if not self._paused:
+            for task in self._queues[BACKFILL]:
+                if source in task.excluded or not self._can_handle(task, source):
+                    continue
+                if not self._is_preferred(task, source):
+                    continue
+                self._queues[BACKFILL].remove(task)
+                return task
         return None
 
-    def _loop(self) -> None:
+    def _requeue(self, task: _Task) -> None:
+        """调用时持有锁:任务回到排队状态(补全回队首,用户回队尾=最近提交优先)。"""
+        task.state = QUEUED
+        if task.priority == BACKFILL:
+            self._queues[BACKFILL].insert(0, task)
+        else:
+            self._queues[USER].append(task)
+
+    def _loop(self, source: str) -> None:
         while True:
             with self._cond:
                 task = None
                 while not self._closed:
-                    task = self._next_task()
+                    task = self._next_task(source)
                     if task is not None:
                         break
                     self._cond.wait()
                 if self._closed:
                     return
                 task.state = RUNNING
+                self._busy.add(source)
                 self._cond.notify_all()
             try:
-                self._run(task)
+                self._run(task, source)
                 state, exc = DONE, None
             except _Yield:
                 with self._cond:
-                    if task.priority == BACKFILL:
-                        task.state = QUEUED
-                        self._queues[BACKFILL].insert(0, task)
-                    else:  # 让路期间被升为用户优先级
-                        task.state = QUEUED
-                        self._queues[USER].append(task)
+                    self._busy.discard(source)
+                    if self._closed:
+                        task.state = CANCELLED
+                    else:
+                        self._requeue(task)
                     self._cond.notify_all()
                 continue
+            except _Requeue as r:
+                with self._cond:
+                    task.excluded.add(source)
+                    self._busy.discard(source)
+                    alternative = (not self._closed) and bool(self._available_sources(task))
+                if alternative:
+                    log.warning("数据源 %s 取任务 %s 失败,放回队列换下一个源: %s", source, task.id, r.exc)
+                    with self._cond:
+                        self._requeue(task)
+                        self._cond.notify_all()
+                    continue
+                if self._closed or task.cancel_requested:
+                    state, exc = CANCELLED, None
+                else:
+                    log.warning("下载任务 %s 在数据源 %s 失败且没有其它源能做: %s", task.id, source, r.exc)
+                    state, exc = FAILED, r.exc
             except _Stopped:
                 state, exc = CANCELLED, None
             except Exception as e:  # noqa: BLE001 任何失败都记在任务上
                 log.warning("下载任务 %s 失败: %s", task.id, e)
                 state, exc = FAILED, e
             with self._cond:
+                self._busy.discard(source)
                 task.state = state
                 task.exc = exc
                 self._trim()
@@ -316,26 +394,26 @@ class SyncService:
         with self._cond:
             return task.cancel_requested or self._closed
 
-    def _should_yield(self, task: _Task) -> bool:
+    def _should_yield(self, task: _Task, source: str) -> bool:
         with self._cond:
             if task.priority != BACKFILL:
                 return False
-            return bool(self._queues[USER]) or self._paused
-
-    def _fetch(self, task: _Task, dataset: str, **params):
-        if task.priority == BACKFILL:
-            return self._sources.fetch(dataset, low_priority=True, **params)
-        return self._sources.fetch(dataset, **params)
+            if self._paused:
+                return True
+            return any(
+                source not in t.excluded and self._can_handle(t, source)
+                for t in self._queues[USER]
+            )
 
     def _fetch_from(self, task: _Task, dataset: str, source: str, **params):
-        """只向指定的源取这一段。取数失败由调用方换源并重新切分。"""
+        """只向指定的源取这一段。取数失败由消费者放回队列换源。"""
         if task.priority == BACKFILL:
             return self._sources.fetch(dataset, only=[source], low_priority=True, **params)
         return self._sources.fetch(dataset, only=[source], **params)
 
-    def _run(self, task: _Task) -> None:
+    def _run(self, task: _Task, source: str) -> None:
         if task.snapshot:
-            return self._run_snapshot(task)
+            return self._run_snapshot(task, source)
         sym, dataset, freq = task.symbol, task.dataset, task.freq
         # 排队期间别的任务可能已补上一部分:开始时重新算缺口
         gaps = self._store.missing_ranges(sym, dataset, task.lo, task.hi)
@@ -343,58 +421,52 @@ class SyncService:
         # 补全从最近的缺口开始,用户任务从最早的缺口开始
         ranges = list(reversed(gaps)) if backfill else list(gaps)
         with self._cond:
-            task.total = task.done + self._count_ranges(ranges, dataset, freq, backfill, None)
+            task.total = task.done + self._count_for_source(
+                ranges, dataset, freq, backfill, source
+            )
         if not ranges:
             return
         if self._stop_requested(task):
             raise _Stopped
         if not (backfill and dataset in ("daily", "daily_status")) and dataset != "daily_status":
-            self._refresh_factors(sym)
+            try:
+                self._refresh_factors(sym, source)
+            except SourceError as exc:
+                raise _Requeue(exc) from exc
         for a, b in ranges:
-            self._run_range(task, sym, dataset, freq, a, b, backfill)
+            self._run_range(task, source, sym, dataset, freq, a, b, backfill)
 
-    def _run_range(self, task: _Task, sym, dataset, freq, a, b, backfill) -> None:
-        """取一个缺口区间:按实际会用到的源切段;某个源取数失败就排除它,按新源能力重切。"""
+    def _count_for_source(self, ranges, dataset, freq, backfill, source) -> int:
+        """按这个消费者自己的源的单次最大区间算需要几段。"""
         name = self._source_dataset(dataset, freq)
-        excluded: set[str] = set()
-        lo, hi = a, b
-        last_error: Exception | None = None
-        while (hi >= lo) if backfill else (lo <= hi):
+        days = self._sources.span_days_for(name, source, freq=freq, bulk=backfill)
+        if days is None:
+            days = _DAILY_CHUNK_DAYS if freq is None else _MINUTE_CHUNK_DAYS
+        n = 0
+        for a, b in ranges:
+            if a > b:
+                continue
+            n += len(list(_chunks_desc(a, b, days) if backfill else _chunks(a, b, days)))
+        return n
+
+    def _run_range(self, task: _Task, source: str, sym, dataset, freq, a, b, backfill) -> None:
+        """消费者用自己这个源取一个缺口区间;取不了就放回队列,由别的源来领。"""
+        name = self._source_dataset(dataset, freq)
+        days = self._sources.span_days_for(name, source, freq=freq, bulk=backfill)
+        if days is None:
+            days = _DAILY_CHUNK_DAYS if freq is None else _MINUTE_CHUNK_DAYS
+        chunks = list(_chunks_desc(a, b, days) if backfill else _chunks(a, b, days))
+        for s, e in chunks:
             if self._stop_requested(task):
                 raise _Stopped
-            chunks = self._sources.plan(
-                name, lo, hi, freq=freq, bulk=backfill, exclude=list(excluded)
-            )
-            if not chunks:
-                if last_error is not None:
-                    raise last_error
-                raise SourceError(f"没有数据源能提供 {name}")
-            src, s, e = chunks[-1] if backfill else chunks[0]
             try:
-                self._fetch_chunk(task, src, sym, dataset, freq, s, e)
+                self._fetch_chunk(task, source, sym, dataset, freq, s, e)
             except SourceError as exc:
-                # 这个源取不了这一段:排除它,按下一个源的能力重新切分
-                excluded.add(src)
-                last_error = exc
-                self._retotal(task, dataset, freq, backfill, lo, hi, excluded)
-                continue
-            if backfill:
-                hi = s - timedelta(days=1)
-            else:
-                lo = e + timedelta(days=1)
+                raise _Requeue(exc) from exc
             with self._cond:
                 task.done += 1
-            if self._should_yield(task) and ((hi >= lo) if backfill else (lo <= hi)):
+            if self._should_yield(task, source):
                 raise _Yield
-
-    def _retotal(self, task: _Task, dataset, freq, backfill, lo, hi, excluded) -> None:
-        """排除掉一个源后重新算剩余段数,让进度总数与实际一致。"""
-        if (hi < lo) if backfill else (lo > hi):
-            return
-        with self._cond:
-            task.total = task.done + self._count_ranges(
-                [(lo, hi)], dataset, freq, backfill, list(excluded)
-            )
 
     def _fetch_chunk(self, task: _Task, src: str, sym, dataset, freq, s: date, e: date) -> None:
         if dataset == "daily":
@@ -410,37 +482,45 @@ class SyncService:
             self._store.save_minute_bars(df, source)
         self._store.mark_covered(sym, dataset, s, e, source=source)
 
-    def _run_snapshot(self, task: _Task) -> None:
+    def _run_snapshot(self, task: _Task, source: str) -> None:
         if self._stop_requested(task):
             raise _Stopped
         dataset, key = task.dataset, task.symbol
-        if dataset == "stock_list":
-            data, source = self._fetch(task, "stock_list")
-            self._store.save_stocks(data, source)
-        elif dataset == "trade_calendar":
-            data, source = self._fetch(task, "trade_calendar")
-            self._store.save_trade_calendar(data, source)
-        else:
-            data, source = self._fetch(task, "adj_factors", symbol=key)
-            self._store.save_adj_factors(key, data, source)
+        try:
+            if dataset == "stock_list":
+                data, src = self._fetch_from(task, "stock_list", source)
+                self._store.save_stocks(data, src)
+            elif dataset == "trade_calendar":
+                data, src = self._fetch_from(task, "trade_calendar", source)
+                self._store.save_trade_calendar(data, src)
+            else:
+                data, src = self._fetch_from(task, "adj_factors", source, symbol=key)
+                self._store.save_adj_factors(key, data, src)
+        except SourceError as exc:
+            raise _Requeue(exc) from exc
         with self._cond:
             task.done = 1
 
-    def _refresh_factors(self, sym: str) -> None:
-        """刷新复权因子。不同数据源的因子口径不同,所以整体来自同一个源:
-        库里已有某个源的因子时只向该源刷新,失败则保留已有因子;库里没有时按优先级取。"""
+    def _refresh_factors(self, sym: str, source: str) -> None:
+        """用当前消费者自己的源刷新复权因子。不同数据源的因子口径不同,整体来自同一个源:
+        库里没有因子时向自己这个源取(取不到由调用方放回队列换源);已有因子且属于自己时刷新,
+        刷新失败保留已有因子;因子属于别的源时不碰(由那个源的消费者处理)。"""
         current = self._store.adj_factor_source(sym)
         if current is None:
-            df, source = self._sources.fetch("adj_factors", symbol=sym)
-            self._store.save_adj_factors(sym, df, source)
+            if not self._sources.can_cover("adj_factors", source, symbol=sym):
+                return
+            df, src = self._sources.fetch("adj_factors", only=[source], symbol=sym)
+            self._store.save_adj_factors(sym, df, src)
             return
         owner = self._sources.primary("adj_factors") if current == self._unknown_source else current
+        if owner != source:
+            return
         try:
-            df, source = self._sources.fetch("adj_factors", only=[owner], symbol=sym)
+            df, src = self._sources.fetch("adj_factors", only=[owner], symbol=sym)
         except SourceError as e:
             log.warning("复权因子刷新失败,保留已有因子(来源 %s): %s", current, e)
             return
-        self._store.save_adj_factors(sym, df, source)
+        self._store.save_adj_factors(sym, df, src)
 
 
 def _check_priority(priority: str) -> None:
@@ -454,3 +534,11 @@ class _Stopped(Exception):
 
 class _Yield(Exception):
     pass
+
+
+class _Requeue(Exception):
+    """当前数据源取不了这个任务:排除该源并把任务放回队列,等别的源来领。"""
+
+    def __init__(self, exc: Exception) -> None:
+        super().__init__(str(exc))
+        self.exc = exc

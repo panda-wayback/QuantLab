@@ -146,7 +146,8 @@ class Adapter:
         s = self._settings
         earliest = max(s.minute_history_start, stock.list_date or s.minute_history_start)
         lo, hi = self._clip(start, end, earliest)
-        tasks, missing = self._ensure(stock.symbol, f"minute_{freq}", lo, hi, freq, fetch)
+        # 15/30/60 由 5 分钟合成,缺口与下载一律按 minute_5 计算
+        tasks, missing = self._ensure(stock.symbol, "minute_5", lo, hi, 5, fetch)
         bars = self._db.query_minute_bars(stock.symbol, freq, lo, hi, adjust, limit, offset)
         return BarsResult(bars, missing, tasks)
 

@@ -242,7 +242,8 @@ def test_baostock_refused_falls_back_to_akshare_for_daily_and_factors(monkeypatc
 
 
 def test_default_chunking_keeps_frontend_ranges_within_request_cap():
-    """前端一次最多请求:日 K 约 1 年、分钟 K 约 2 个月;按各源每次 250 条分段后,不超过默认请求上限。"""
+    """前端一次最多请求:日 K 约 1 年、分钟 K 约 2 个月;分钟 K 只取 5 分钟(15/30/60 由查询时合成);
+    按各源每次 250 条分段后,不超过默认请求上限。"""
     import math
 
     from quantlab.datasource import Capability, DataSources
@@ -251,10 +252,9 @@ def test_default_chunking_keeps_frontend_ranges_within_request_cap():
     hub = DataSources(s)
     try:
         assert hub.max_span_days("daily_bars") == 350
-        assert [hub.max_span_days("minute_bars", f) for f in (5, 15, 30, 60)] == [5, 15, 31, 62]
+        assert hub.max_span_days("minute_bars", 5) == 5
         assert math.ceil(366 / hub.max_span_days("daily_bars")) <= s.max_fetch_requests
-        for freq in (5, 15, 30, 60):
-            assert math.ceil(61 / hub.max_span_days("minute_bars", freq)) <= s.max_fetch_requests
+        assert math.ceil(61 / hub.max_span_days("minute_bars", 5)) <= s.max_fetch_requests
     finally:
         hub.close()
 
